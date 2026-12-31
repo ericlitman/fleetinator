@@ -20,23 +20,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func readRegularPrivateFile(f *os.File, path, label string) ([]byte, error) {
+func readRegularPrivateFile(f *os.File, label string) ([]byte, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		return nil, fmt.Errorf("stat %s %s: %w", label, path, err)
+		return nil, fmt.Errorf("stat %s: %w", label, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, fmt.Errorf("%s %s must be a regular file", label, path)
+		return nil, fmt.Errorf("%s must be a regular file", label)
 	}
 	if st.Uid != uint32(os.Geteuid()) {
-		return nil, fmt.Errorf("%s %s must be owned by the current user", label, path)
+		return nil, fmt.Errorf("%s must be owned by the current user", label)
 	}
 	if st.Mode&0o077 != 0 {
-		return nil, fmt.Errorf("%s %s must not be group/world accessible (mode %04o)", label, path, st.Mode&0o777)
+		return nil, fmt.Errorf("%s must not be group/world accessible (mode %04o)", label, st.Mode&0o777)
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
-		return nil, fmt.Errorf("read %s %s: %w", label, path, err)
+		return nil, fmt.Errorf("read %s: %w", label, err)
 	}
 	return raw, nil
 }
@@ -44,17 +44,17 @@ func readRegularPrivateFile(f *os.File, path, label string) ([]byte, error) {
 func readPrivateFile(path, label string) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open %s %s: %w", label, path, err)
+		return nil, fmt.Errorf("open %s: %w", label, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
+	f := os.NewFile(uintptr(fd), label)
 	defer func() { _ = f.Close() }()
-	return readRegularPrivateFile(f, path, label)
+	return readRegularPrivateFile(f, label)
 }
 
 func readPrivateFileInPrivateDir(path, dirLabel, fileLabel string) ([]byte, error) {
 	dir, base := filepath.Split(path)
 	if base == "" || base == "." || base == ".." {
-		return nil, fmt.Errorf("%s path %s must name a file", fileLabel, path)
+		return nil, fmt.Errorf("%s path must name a file", fileLabel)
 	}
 	dir = strings.TrimRight(dir, string(filepath.Separator))
 	if dir == "" {
@@ -67,31 +67,31 @@ func readPrivateFileInPrivateDir(path, dirLabel, fileLabel string) ([]byte, erro
 
 	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open %s %s: %w", dirLabel, dir, err)
+		return nil, fmt.Errorf("open %s: %w", dirLabel, err)
 	}
 	defer func() { _ = unix.Close(dirFD) }()
 
 	var dirStat unix.Stat_t
 	if err := unix.Fstat(dirFD, &dirStat); err != nil {
-		return nil, fmt.Errorf("stat %s %s: %w", dirLabel, dir, err)
+		return nil, fmt.Errorf("stat %s: %w", dirLabel, err)
 	}
 	if dirStat.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return nil, fmt.Errorf("%s %s must be a directory", dirLabel, dir)
+		return nil, fmt.Errorf("%s must be a directory", dirLabel)
 	}
 	if dirStat.Uid != uint32(os.Geteuid()) {
-		return nil, fmt.Errorf("%s %s must be owned by the current user", dirLabel, dir)
+		return nil, fmt.Errorf("%s must be owned by the current user", dirLabel)
 	}
 	if dirStat.Mode&0o077 != 0 {
-		return nil, fmt.Errorf("%s %s must have mode 0700 (got %04o)", dirLabel, dir, dirStat.Mode&0o777)
+		return nil, fmt.Errorf("%s must have mode 0700 (got %04o)", dirLabel, dirStat.Mode&0o777)
 	}
 
 	fileFD, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open %s %s: %w", fileLabel, path, err)
+		return nil, fmt.Errorf("open %s: %w", fileLabel, err)
 	}
-	f := os.NewFile(uintptr(fileFD), path)
+	f := os.NewFile(uintptr(fileFD), fileLabel)
 	defer func() { _ = f.Close() }()
-	return readRegularPrivateFile(f, path, fileLabel)
+	return readRegularPrivateFile(f, fileLabel)
 }
 
 func ReadTokenFile(path string) (string, error) {
@@ -101,7 +101,7 @@ func ReadTokenFile(path string) (string, error) {
 	}
 	tok := strings.TrimSpace(string(raw))
 	if tok == "" || strings.ContainsAny(tok, "\r\n") {
-		return "", fmt.Errorf("token file %s must contain a single non-empty line", path)
+		return "", errors.New("token file must contain a single non-empty line")
 	}
 	return tok, nil
 }

@@ -72,6 +72,10 @@ type SimlockConfig struct {
 func Load(path string) (Registry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return Registry{}, fmt.Errorf("read hosts registry: %w", pathErr.Err)
+		}
 		return Registry{}, fmt.Errorf("read hosts registry: %w", err)
 	}
 	return Parse(data)
