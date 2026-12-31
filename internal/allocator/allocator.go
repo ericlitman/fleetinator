@@ -60,7 +60,6 @@ func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float
 		case scorer.OutcomePlaced:
 			h := byName[d.Host]
 			h.Allocations = append(h.Allocations, scorer.Allocation{
-				WorktreePath:   req.WorktreePath,
 				SlotKind:       req.Resources.SlotKind,
 				SlotIndex:      d.SlotIndex,
 				CPUCores:       req.Resources.CPUCores,

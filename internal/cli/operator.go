@@ -50,7 +50,7 @@ func (c operatorClient) post(ctx context.Context, body any, segments ...string) 
 }
 
 func (c operatorClient) do(ctx context.Context, method string, query url.Values, payload []byte, segments ...string) ([]byte, error) {
-	body, err := c.open(ctx, 5*time.Second, method, query, payload, segments...)
+	body, err := c.open(ctx, method, query, payload, segments...)
 	if err != nil {
 		return nil, err
 	}
@@ -58,11 +58,7 @@ func (c operatorClient) do(ctx context.Context, method string, query url.Values,
 	return io.ReadAll(body)
 }
 
-func (c operatorClient) stream(ctx context.Context, query url.Values, segments ...string) (io.ReadCloser, error) {
-	return c.open(ctx, 0, http.MethodGet, query, nil, segments...)
-}
-
-func (c operatorClient) open(ctx context.Context, timeout time.Duration, method string, query url.Values, payload []byte, segments ...string) (io.ReadCloser, error) {
+func (c operatorClient) open(ctx context.Context, method string, query url.Values, payload []byte, segments ...string) (io.ReadCloser, error) {
 	if *c.tokenFile == "" {
 		return nil, errors.New("--token-file <path> is required")
 	}
@@ -82,10 +78,7 @@ func (c operatorClient) open(ctx context.Context, timeout time.Duration, method 
 		req.URL.RawQuery = query.Encode()
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	client := &http.Client{
-		Timeout:       timeout,
-		CheckRedirect: auth.DisallowRedirects,
-	}
+	client := &http.Client{CheckRedirect: auth.DisallowRedirects}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New(auth.SanitizeError(err))
@@ -240,7 +233,7 @@ func runDecisions(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if flagVisited(fs, "limit") {
 		query.Set("limit", strconv.Itoa(*limit))
 	}
-	body, err := client.stream(ctx, query, "decisions")
+	body, err := client.open(ctx, http.MethodGet, query, nil, "decisions")
 	if err != nil {
 		return err
 	}

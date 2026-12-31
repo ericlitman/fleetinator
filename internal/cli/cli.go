@@ -12,10 +12,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 
 	"github.com/ericlitman/fleetinator/internal/agent"
@@ -178,30 +176,10 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	hangups := make(chan os.Signal, 1)
-	signal.Notify(hangups, syscall.SIGHUP)
-	defer signal.Stop(hangups)
-	go reloadOnHangup(runCtx, hangups, srv, logger)
-
 	cache.StartShhwitchPoller(runCtx, nil, "http://127.0.0.1:8322/health")
 
 	logger.Info("starting fleetinator server", "listen", "127.0.0.1:8325")
 	return srv.RunHTTP(runCtx, "127.0.0.1:8325")
-}
-
-func reloadOnHangup(ctx context.Context, hangups <-chan os.Signal, srv *server.Server, logger *slog.Logger) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-hangups:
-			if err := srv.Reload(); err != nil {
-				logger.Error("reload failed; keeping the previous hosts and tokens", "err", err)
-			} else {
-				logger.Info("reloaded hosts and tokens")
-			}
-		}
-	}
 }
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {

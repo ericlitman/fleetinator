@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -122,7 +121,7 @@ func (f *fixture) reserve(key, extra string) store.Reservation {
 func (f *fixture) reconcileAfter(d time.Duration) {
 	f.t.Helper()
 	f.now = f.now.Add(d)
-	if err := f.srv.Reconcile(context.Background(), f.srv.config().reg); err != nil {
+	if err := f.srv.Reconcile(context.Background()); err != nil {
 		f.t.Fatalf("Reconcile: %v", err)
 	}
 }
@@ -262,17 +261,18 @@ func TestDelayedPreRebootReportIsIgnored(t *testing.T) {
 func TestGrantsBeforeTheNextReportConsumeItsCapacity(t *testing.T) {
 	const mac = `{"version":1,"hosts":[{"host":"linux-1","alwaysOn":true,"weight":100,"os":"darwin","singleCore":1,"multiCore":1,
 		"totalCpuCores":16,"totalMemGb":64,"capacityUnits":4,"heavyRunSlots":3}]}`
-	for name, tc := range map[string]struct{ before, request, after string }{
-		"cpu":        {`"cpuUsedPercent":50,"memAvailRatio":1,"memAvailGb":64`, `"cpuCores":6`, `"cpuUsedPercent":62.5,"memAvailRatio":1,"memAvailGb":64`},
-		"memory":     {`"cpuUsedPercent":0,"memAvailRatio":0.25,"memAvailGb":16`, `"cpuCores":0,"memGb":12`, `"cpuUsedPercent":0,"memAvailRatio":0.2,"memAvailGb":12`},
-		"simulators": {`"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`, `"cpuCores":0,"needsSimulator":true`, `"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`},
+	for name, tc := range map[string]struct {
+		before, request, after string
+		afterReport            store.State
+	}{
+		"cpu":        {`"cpuUsedPercent":50,"memAvailRatio":1,"memAvailGb":64`, `"cpuCores":6`, `"cpuUsedPercent":62.5,"memAvailRatio":1,"memAvailGb":64`, store.StateActive},
+		"memory":     {`"cpuUsedPercent":0,"memAvailRatio":0.25,"memAvailGb":16`, `"cpuCores":0,"memGb":12`, `"cpuUsedPercent":0,"memAvailRatio":0.25,"memAvailGb":16`, store.StatePending},
+		"simulators": {`"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`, `"cpuCores":0,"needsSimulator":true`, `"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`, store.StatePending},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			f.write("hosts.json", mac)
-			if err := f.srv.Reload(); err != nil {
-				t.Fatalf("Reload: %v", err)
-			}
+			f.restart()
 			const disks = `,"disks":[{"path":"/","freeGb":100}]`
 			f.sample(tc.before+disks, 0)
 			f.now = f.now.Add(time.Second)
@@ -287,7 +287,7 @@ func TestGrantsBeforeTheNextReportConsumeItsCapacity(t *testing.T) {
 			f.now = f.now.Add(time.Second)
 			f.sample(tc.after+disks, 0)
 			f.reconcileAfter(0)
-			f.expect(second.ID, store.StateActive, "")
+			f.expect(second.ID, tc.afterReport, "")
 		})
 	}
 }
@@ -305,11 +305,10 @@ func TestGrantsStayPendingWhateverTheAgentClockAndLockWait(t *testing.T) {
 		f := newFixture(t)
 		f.sample(halfBusy, 0)
 		rec, _ := f.srv.cache.Get("linux-1")
-		reg := f.srv.config().reg
 		fleetAfterReport := func() []scorer.Host {
 			f.now = f.now.Add(time.Second)
 			f.srv.cache.Put(rec.Report)
-			return f.srv.fleetWith(reg)()
+			return f.srv.fleet()
 		}
 		req, err := store.ReservationRequest{IdempotencyKey: "first", BasePriority: 4, ResourceVector: scorer.ResourceVector{WorkloadKind: "test", CPUCores: 6}}.Normalize()
 		if err != nil {
@@ -328,9 +327,7 @@ func TestSimulatorGrantsKeepTheirCapacityAcrossReports(t *testing.T) {
 	f := newFixture(t)
 	f.write("hosts.json", `{"version":1,"hosts":[{"host":"linux-1","alwaysOn":true,"weight":100,"os":"darwin","singleCore":1,"multiCore":1,
 		"totalCpuCores":16,"totalMemGb":64,"capacityUnits":4,"heavyRunSlots":3}]}`)
-	if err := f.srv.Reload(); err != nil {
-		t.Fatalf("Reload: %v", err)
-	}
+	f.restart()
 	var first store.Reservation
 	for i, want := range []store.State{store.StateActive, store.StateActive, store.StatePending} {
 		f.now = f.now.Add(5 * time.Second)
@@ -367,38 +364,6 @@ func TestStartupGraceQueuesUntilTheFirstReport(t *testing.T) {
 	f.report("boot-1")
 	f.reconcileAfter(5 * time.Second)
 	f.expect(waiting.ID, store.StateActive, "")
-}
-
-func TestOperatorHandlersUseTheAuthenticatedConfig(t *testing.T) {
-	for name, tc := range map[string]struct {
-		handler func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig)
-		body    string
-		want    string
-	}{
-		"status": {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handleStatus }, "", `"host":"linux-1"`},
-		"drain":  {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handleDrain }, "", `"drained":true`},
-		"pick":   {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handlePick }, `{"workloadKind":"probe"}`, `"host":"linux-1"`},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newFixture(t)
-			f.report("boot-1")
-			f.write("hosts.json", `{"version":1,"hosts":[{"host":"linux-2","weight":0,"os":"linux"}]}`)
-			reloadThenHandle := f.srv.operator(func(w http.ResponseWriter, r *http.Request, cfg liveConfig) {
-				if err := f.srv.Reload(); err != nil {
-					t.Errorf("Reload: %v", err)
-				}
-				tc.handler(f.srv)(w, r, cfg)
-			})
-			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(tc.body))
-			req.SetPathValue("host", "linux-1")
-			req.Header.Set("Authorization", "Bearer op")
-			rec := httptest.NewRecorder()
-			reloadThenHandle(rec, req)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
-				t.Errorf("got %d %s, want 200 with %s", rec.Code, rec.Body, tc.want)
-			}
-		})
-	}
 }
 
 func TestDecisionsOutliveTheServerWriteTimeout(t *testing.T) {
@@ -513,39 +478,4 @@ func TestDrainIsIdempotentAndUndrainDispatches(t *testing.T) {
 		f.expect(res.ID, store.StateActive, "")
 	}
 	f.call("op", http.MethodPost, "/v1/hosts/nope/drain", "", http.StatusNotFound, nil)
-}
-
-func TestReloadKeepsPreviousConfigOnInvalidFile(t *testing.T) {
-	f := newFixture(t)
-	status := func(token string, want int) (hosts int) {
-		var resp StatusResponse
-		f.call(token, http.MethodGet, "/v1/status", "", want, &resp)
-		return len(resp.Hosts)
-	}
-	oneHost := `{"version":1,"hosts":[{"host":"linux-1","weight":0,"os":"linux"}]}`
-
-	f.write("hosts.json", oneHost)
-	f.write("tokens.json", `{"operator":""}`)
-	if err := f.srv.Reload(); err == nil {
-		t.Fatal("expected invalid tokens to fail the reload")
-	}
-	if n := status("op", http.StatusOK); n != 2 {
-		t.Fatalf("expected the previous registry, got %d hosts", n)
-	}
-
-	f.write("hosts.json", `{"version":1,"hosts":[]}`)
-	f.write("tokens.json", `{"operator":"op-2"}`)
-	if err := f.srv.Reload(); err == nil {
-		t.Fatal("expected an invalid registry to fail the reload")
-	}
-	status("op-2", http.StatusUnauthorized)
-
-	f.write("hosts.json", oneHost)
-	if err := f.srv.Reload(); err != nil {
-		t.Fatalf("Reload: %v", err)
-	}
-	status("op", http.StatusUnauthorized)
-	if n := status("op-2", http.StatusOK); n != 1 {
-		t.Fatalf("expected the new registry, got %d hosts", n)
-	}
 }

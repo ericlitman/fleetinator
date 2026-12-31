@@ -422,10 +422,10 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	}
 	allocations, err := queryAll(ctx, q, func(rows *sql.Rows) (a hostAllocation, err error) {
 		var grantedAt int64
-		err = rows.Scan(&a.host, &a.LeaseID, &a.WorktreePath, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt)
+		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt)
 		a.GrantedAt = fromNanos(grantedAt)
 		return a, err
-	}, `SELECT r.host, r.lease_id, r.worktree_path, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at
+	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at
 		FROM reservations r JOIN assignments a ON a.reservation_id = r.id
 		WHERE r.state IN ('granted', 'active', 'unknown')`)
 	if err != nil {

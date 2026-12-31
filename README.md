@@ -26,7 +26,7 @@ CGO_ENABLED=0 go build .
 
 `pick`, `decisions`, `drain`, `undrain` and `worker force-release` take `--server <url>` and `--token-file <operator.token>`, like `status`.
 
-The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup and again on `SIGHUP`. If either file is invalid, the server logs the error and keeps the previous contents of both.
+The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup.
 
 ## Placement API
 
@@ -79,7 +79,6 @@ Description=fleetinator server
 
 [Service]
 ExecStart=%h/.local/bin/fleetinator server --tokens %h/.config/fleetinator/tokens.json
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 
 [Install]
@@ -94,11 +93,11 @@ systemctl --user enable --now fleetinator-server
 loginctl enable-linger
 ```
 
-Apply changes to `hosts.json` or `tokens.json` with `systemctl --user reload fleetinator-server`, then check its journal for `reloaded hosts and tokens`.
+Check changes to `hosts.json` with `fleetinator hosts validate`. Apply changes to `hosts.json` or `tokens.json` with `systemctl --user restart fleetinator-server`.
 
 ## Deploy an agent
 
-On Linux, use the same unit as `fleetinator-agent.service`, without `ExecReload`, and with this command:
+On Linux, use the same unit as `fleetinator-agent.service` with this command:
 
 ```ini
 ExecStart=%h/.local/bin/fleetinator agent --host <name> --server https://<server-host>:8325 --token-file %h/.config/fleetinator/token

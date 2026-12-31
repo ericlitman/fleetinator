@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -55,7 +54,6 @@ func (r ResourceVector) Validate() error {
 
 type Allocation struct {
 	LeaseID        string
-	WorktreePath   string
 	SlotKind       string
 	SlotIndex      int
 	CPUCores       float64
@@ -310,18 +308,14 @@ func unhealthyReason(req ResourceVector, h Host) string {
 		case rep.Simlock == nil:
 			return "simlock telemetry missing"
 		}
-		leased, pending := 0, 0
+		leased := 0
 		for _, a := range h.Allocations {
-			if !a.NeedsSimulator {
-				continue
-			}
-			leased++
-			if a.PendingSample {
-				pending++
+			if a.NeedsSimulator {
+				leased++
 			}
 		}
-		if max(leased, rep.Simlock.Running+rep.Simlock.Reserved+pending) >= rep.Simlock.MaxRunning {
-			return fmt.Sprintf("simulators full (%d leased; %d running + %d reserved + %d newly granted of %d)", leased, rep.Simlock.Running, rep.Simlock.Reserved, pending, rep.Simlock.MaxRunning)
+		if rep.Simlock.Running+rep.Simlock.Reserved+leased >= rep.Simlock.MaxRunning {
+			return fmt.Sprintf("simulators full (%d running + %d reserved + %d leased of %d)", rep.Simlock.Running, rep.Simlock.Reserved, leased, rep.Simlock.MaxRunning)
 		}
 	}
 	return diskReason(req, h)
@@ -390,32 +384,13 @@ func freeSlot(req ResourceVector, h Host) (int, string) {
 
 func heavySlotsInUse(h Host) int {
 	unmatched := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return a.SlotKind != "" })
-	slices.SortStableFunc(unmatched, func(a, b Allocation) int { return cmp.Compare(len(b.WorktreePath), len(a.WorktreePath)) })
-
 	slots := make(map[int]bool)
-	var unidentified []telemetry.SlotHolder
 	for _, holder := range h.Report.HeavySlotHolders {
-		if slots[holder.Slot] {
-			continue
-		}
 		slots[holder.Slot] = true
-		hasLease := func(a Allocation) bool { return holder.LeaseID != "" && holder.LeaseID == a.LeaseID }
-		switch {
-		case holder.Malformed:
-		case slices.ContainsFunc(h.Allocations, hasLease):
-			unmatched = slices.DeleteFunc(unmatched, hasLease)
-		default:
-			unidentified = append(unidentified, holder)
-		}
+		unmatched = slices.DeleteFunc(unmatched, func(a Allocation) bool { return holds(holder, a) })
 	}
 	for _, slot := range h.Report.HeavySlots {
 		slots[slot] = true
-	}
-	for _, holder := range unidentified {
-		i := slices.IndexFunc(unmatched, func(a Allocation) bool { return isWithin(holder.CWD, a.WorktreePath) })
-		if i >= 0 {
-			unmatched = slices.Delete(unmatched, i, i+1)
-		}
 	}
 	return len(slots) + len(unmatched)
 }
@@ -428,7 +403,7 @@ func HeavyHolders(rep *telemetry.HostReport, allocations []Allocation) (leased, 
 			continue
 		}
 		counted[holder.Slot] = true
-		if isLeased(holder, allocations) {
+		if slices.ContainsFunc(allocations, func(a Allocation) bool { return holds(holder, a) }) {
 			leased++
 		} else {
 			unleased++
@@ -443,21 +418,8 @@ func HeavyHolders(rep *telemetry.HostReport, allocations []Allocation) (leased, 
 	return leased, unleased
 }
 
-func isLeased(holder telemetry.SlotHolder, allocations []Allocation) bool {
-	if holder.Malformed {
-		return false
-	}
-	return slices.ContainsFunc(allocations, func(a Allocation) bool {
-		return holder.LeaseID != "" && holder.LeaseID == a.LeaseID || isWithin(holder.CWD, a.WorktreePath)
-	})
-}
-
-func isWithin(cwd, worktree string) bool {
-	if cwd == "" || worktree == "" {
-		return false
-	}
-	cwd, worktree = path.Clean(cwd), path.Clean(worktree)
-	return cwd == worktree || strings.HasPrefix(cwd, worktree+"/")
+func holds(holder telemetry.SlotHolder, a Allocation) bool {
+	return !holder.Malformed && holder.LeaseID != "" && holder.LeaseID == a.LeaseID
 }
 
 func effectiveCPU(h Host) float64 {
@@ -476,14 +438,11 @@ func effectiveCPU(h Host) float64 {
 }
 
 func freeMem(h Host) float64 {
-	reserved, pending := 0.0, 0.0
+	reserved := 0.0
 	for _, a := range h.Allocations {
 		reserved += a.MemGB
-		if a.PendingSample {
-			pending += a.MemGB
-		}
 	}
-	return min(float64(h.Config.TotalMemGB)-reserved, *h.Report.MemAvailGB-pending)
+	return max(0, min(float64(h.Config.TotalMemGB), *h.Report.MemAvailGB)-reserved)
 }
 
 func headroom(h Host) float64 {

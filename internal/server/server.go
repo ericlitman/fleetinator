@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
@@ -39,19 +38,13 @@ type Config struct {
 	Logger    *slog.Logger
 }
 
-type liveConfig struct {
-	reg    registry.Registry
-	tokens map[string]string
-}
-
 type Server struct {
 	cfg       Config
 	store     *store.Store
 	cache     *telemetry.Cache
 	startedAt time.Time
-
-	mu   sync.RWMutex
-	live liveConfig
+	reg       registry.Registry
+	tokens    map[string]string
 }
 
 func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
@@ -70,33 +63,15 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 	if cache == nil {
 		cache = telemetry.NewCache(cfg.Now)
 	}
-	s := &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now()}
-	if err := s.Reload(); err != nil {
+	reg, err := registry.Load(cfg.HostsPath)
+	if err != nil {
 		return nil, err
 	}
-	return s, nil
-}
-
-// Reload replaces the live registry and tokens with the current files. If either file is invalid, both keep their previous contents.
-func (s *Server) Reload() error {
-	reg, err := registry.Load(s.cfg.HostsPath)
+	tokens, err := auth.LoadHostTokens(cfg.TokensPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tokens, err := auth.LoadHostTokens(s.cfg.TokensPath)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.live = liveConfig{reg: reg, tokens: tokens}
-	return nil
-}
-
-func (s *Server) config() liveConfig {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.live
+	return &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now(), reg: reg, tokens: tokens}, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -150,19 +125,18 @@ type StatusResponse struct {
 	Hosts       []HostStatus               `json:"hosts"`
 }
 
-func (c liveConfig) authorized(r *http.Request, tokenKey string) bool {
+func (s *Server) authorized(r *http.Request, tokenKey string) bool {
 	presented, ok := auth.BearerToken(r)
-	return ok && auth.ConstantTimeEqual(presented, c.tokens[tokenKey])
+	return ok && auth.ConstantTimeEqual(presented, s.tokens[tokenKey])
 }
 
-func (s *Server) operator(next func(http.ResponseWriter, *http.Request, liveConfig)) http.HandlerFunc {
+func (s *Server) operator(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cfg := s.config()
-		if !cfg.authorized(r, OperatorTokenKey) {
+		if !s.authorized(r, OperatorTokenKey) {
 			writeUnauthorized(w)
 			return
 		}
-		next(w, r, cfg)
+		next(w, r)
 	}
 }
 
@@ -171,14 +145,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy", "error": err.Error()})
 		return
 	}
-	reg := s.config().reg
 	resp := HealthResponse{
 		Status:            "ok",
 		StartedAt:         s.startedAt.UTC(),
-		ConfiguredHosts:   len(reg.Hosts),
+		ConfiguredHosts:   len(s.reg.Hosts),
 		ShhwitchReachable: s.cache.Shhwitch().Reachable,
 	}
-	for _, h := range reg.Hosts {
+	for _, h := range s.reg.Hosts {
 		_, fresh := s.cache.Get(h.Host)
 		switch fresh {
 		case telemetry.FreshnessFresh:
@@ -194,15 +167,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, live liveConfig) {
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	occupancy, err := s.store.Occupancy(r.Context())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	shh := s.cache.Shhwitch()
-	hosts := make([]HostStatus, 0, len(live.reg.Hosts))
-	for _, cfg := range live.reg.Hosts {
+	hosts := make([]HostStatus, 0, len(s.reg.Hosts))
+	for _, cfg := range s.reg.Hosts {
 		occupied := occupancy[cfg.Host]
 		hs := HostStatus{
 			Config:             cfg,
@@ -239,8 +212,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, live liveC
 
 func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	host := r.PathValue("host")
-	cfg := s.config()
-	if _, known := cfg.reg.Host(host); !known || !cfg.authorized(r, host) {
+	if _, known := s.reg.Host(host); !known || !s.authorized(r, host) {
 		writeUnauthorized(w)
 		return
 	}

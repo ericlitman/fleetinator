@@ -31,7 +31,7 @@ func idleHost(name, os string, single, multi int) Host {
 func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
-	leased := Allocation{LeaseID: "lease-1", WorktreePath: "/w/tree", CPUCores: 4}
+	leased := Allocation{LeaseID: "lease-1", CPUCores: 4}
 	holder := func(slot int, lease, cwd string) telemetry.SlotHolder {
 		return telemetry.SlotHolder{Slot: slot, PID: 1, LeaseID: lease, CWD: cwd}
 	}
@@ -48,10 +48,6 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 		"leased job running at its reservation counts once": {4, []Allocation{leased}, []telemetry.SlotHolder{holder(1, "lease-1", "/other")}, []int{1}, 4, 1, 0},
 		"leased job not yet running keeps its reservation":  {0, []Allocation{leased}, nil, nil, 4, 0, 0},
 		"load above the lease is external":                  {10, []Allocation{leased}, nil, nil, 10, 0, 0},
-		"worktree root matches":                             {4, []Allocation{leased}, []telemetry.SlotHolder{holder(1, "", "/w/tree/")}, nil, 4, 1, 0},
-		"worktree child matches":                            {4, []Allocation{leased}, []telemetry.SlotHolder{holder(1, "stale", "/w/tree/pkg")}, nil, 4, 1, 0},
-		"worktree sibling prefix does not match":            {4, []Allocation{leased}, []telemetry.SlotHolder{holder(1, "", "/w/tree-2")}, nil, 4 + perSlot, 0, 1},
-		"worktree escape does not match":                    {4, []Allocation{leased}, []telemetry.SlotHolder{holder(1, "", "/w/tree/../x")}, nil, 4 + perSlot, 0, 1},
 		"idle unleased holder reserves one slot share":      {0, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, perSlot, 0, 1},
 		"busy unleased holder is not added to its own load": {9, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, 9, 0, 1},
 		"duplicate holder counts once":                      {0, nil, []telemetry.SlotHolder{holder(2, "", "/x"), holder(2, "", "/x")}, []int{2}, perSlot, 0, 1},
@@ -253,20 +249,13 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		want        int
 	}{
 		"one lease holding two slots does not hide an unstarted lease": {
-			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
+			[]Allocation{{LeaseID: "a"}, {LeaseID: "b"}},
 			[]telemetry.SlotHolder{{Slot: 1, LeaseID: "a", CWD: "/w"}, {Slot: 2, LeaseID: "a", CWD: "/w"}}, nil, 3},
-		"one holder matches one of two leases in its worktree": {
-			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
-			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w"}}, nil, 2},
-		"a lease ID match precedes a worktree match": {
-			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
-			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w"}, {Slot: 2, LeaseID: "a"}}, nil, 2},
-		"a ci holder does not hide a workerless lease in its worktree": {
-			[]Allocation{{LeaseID: "ci", SlotKind: "ci-linux", WorktreePath: "/w"}, {LeaseID: "a", WorktreePath: "/w"}},
+		"a ci holder does not hide a workerless lease": {
+			[]Allocation{{LeaseID: "ci", SlotKind: "ci-linux"}, {LeaseID: "a"}},
 			[]telemetry.SlotHolder{{Slot: 1, LeaseID: "ci", CWD: "/w"}}, nil, 2},
-		"nested worktrees match their own holders": {
-			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w/nested"}},
-			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w/nested"}, {Slot: 2, CWD: "/w"}}, nil, 2},
+		"an unidentified holder does not hide a new lease": {
+			[]Allocation{{LeaseID: "a"}}, []telemetry.SlotHolder{{Slot: 1, CWD: "/w"}}, nil, 2},
 		"slots without a holder count once": {
 			[]Allocation{{LeaseID: "a"}}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "a"}}, []int{1, 2}, 2},
 	} {
