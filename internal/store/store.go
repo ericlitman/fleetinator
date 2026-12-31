@@ -16,7 +16,8 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -31,27 +32,82 @@ const stagedName = "snapshot.db"
 
 var sidecarSuffixes = []string{"-wal", "-shm", "-journal"}
 
+const openDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+func requirePrivateDir(fd int, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat directory %s: %w", name, err)
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return fmt.Errorf("%s must be a directory", name)
+	case st.Uid != uint32(os.Geteuid()):
+		return fmt.Errorf("directory %s must be owned by the current user", name)
+	case st.Mode&0o077 != 0:
+		return fmt.Errorf("directory %s must have mode 0700 (got %04o)", name, st.Mode&0o777)
+	}
+	return nil
+}
+
+func requireTrustedAncestor(fd int, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat directory %s: %w", name, err)
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return fmt.Errorf("%s must be a directory", name)
+	case st.Uid != 0 && st.Uid != uint32(os.Geteuid()):
+		return fmt.Errorf("parent directory %s must be owned by root or the current user", name)
+	case st.Mode&0o022 != 0 && st.Mode&unix.S_ISVTX == 0:
+		return fmt.Errorf("parent directory %s must not be group- or world-writable without the sticky bit (got %04o)", name, st.Mode&0o7777)
+	}
+	return nil
+}
+
 func openPrivateDirAt(parentFD int, name string) (int, error) {
-	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(parentFD, name, openDirFlags, 0)
 	if err != nil {
 		return -1, fmt.Errorf("open directory %s: %w", name, err)
 	}
-	var st unix.Stat_t
-	err = unix.Fstat(fd, &st)
-	switch {
-	case err != nil:
-	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
-		err = fmt.Errorf("%s must be a directory", name)
-	case st.Uid != uint32(os.Geteuid()):
-		err = fmt.Errorf("directory %s must be owned by the current user", name)
-	case st.Mode&0o077 != 0:
-		err = fmt.Errorf("directory %s must have mode 0700 (got %04o)", name, st.Mode&0o777)
-	}
-	if err != nil {
+	if err := requirePrivateDir(fd, name); err != nil {
 		_ = unix.Close(fd)
 		return -1, err
 	}
 	return fd, nil
+}
+
+func openPrivateDir(resolvedDir string) (int, error) {
+	if !filepath.IsAbs(resolvedDir) {
+		return -1, fmt.Errorf("directory %s must be an absolute path", resolvedDir)
+	}
+	curPath := "/"
+	curFD, err := unix.Open(curPath, openDirFlags, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open directory %s: %w", curPath, err)
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(resolvedDir, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		if err := requireTrustedAncestor(curFD, curPath); err != nil {
+			_ = unix.Close(curFD)
+			return -1, err
+		}
+		curPath = filepath.Join(curPath, part)
+		nextFD, err := unix.Openat(curFD, part, openDirFlags, 0)
+		_ = unix.Close(curFD)
+		if err != nil {
+			return -1, fmt.Errorf("open directory %s: %w", curPath, err)
+		}
+		curFD = nextFD
+	}
+	if err := requirePrivateDir(curFD, resolvedDir); err != nil {
+		_ = unix.Close(curFD)
+		return -1, err
+	}
+	return curFD, nil
 }
 
 func resolvePrivatePath(path string, createParent bool) (resolved string, dirFD int, base string, err error) {
@@ -80,7 +136,7 @@ func resolvePrivatePath(path string, createParent bool) (resolved string, dirFD 
 	if err != nil {
 		return "", -1, "", err
 	}
-	dirFD, err = openPrivateDirAt(unix.AT_FDCWD, resolvedDir)
+	dirFD, err = openPrivateDir(resolvedDir)
 	if err != nil {
 		return "", -1, "", err
 	}
@@ -195,7 +251,11 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
 		}
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: resolved}, nil
+}
+
+func (s *Store) Path() string {
+	return s.path
 }
 
 func (s *Store) Close() error {

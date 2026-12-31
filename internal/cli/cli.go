@@ -42,16 +42,21 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 	case "agent":
 		return runAgent(ctx, args[1:], stderr)
 	case "status":
-		return runStatus(ctx, args[1:], stdout)
+		return runStatus(ctx, args[1:], stdout, stderr)
 	case "backup":
-		return runBackup(ctx, args[1:], stdout)
+		return runBackup(ctx, args[1:], stdout, stderr)
 	case "hosts":
-		return runHosts(args[1:], stdout)
+		return runHosts(args[1:], stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 }
+
+const (
+	hostsFileUsage = "path to hosts.json registry (default ~/.config/fleetinator/hosts.json)"
+	dbUsage        = "path to SQLite WAL database (default $XDG_STATE_HOME/fleetinator/fleetinator.db, or ~/.local/state/fleetinator/fleetinator.db)"
+)
 
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage: fleetinator <command> [flags]
@@ -65,26 +70,55 @@ Commands:
   version  Print build version`)
 }
 
-func defaultConfigDir() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "fleetinator")
-}
-
-func defaultStateDir() string {
-	if xdg := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(xdg) {
-		return filepath.Join(xdg, "fleetinator")
+func defaultConfigPath(name string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve default config path: %w", err)
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "fleetinator")
+	return filepath.Join(home, ".config", "fleetinator", name), nil
 }
 
-func parseFlags(fs *flag.FlagSet, args []string) (helped bool, err error) {
+func defaultDBPath() (string, error) {
+	if xdg := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(xdg) {
+		return strings.TrimRight(xdg, string(filepath.Separator)) + "/fleetinator/fleetinator.db", nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve default state path: %w", err)
+	}
+	return filepath.Join(home, ".local", "state", "fleetinator", "fleetinator.db"), nil
+}
+
+func flagVisited(fs *flag.FlagSet, name string) bool {
+	visited := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			visited = true
+		}
+	})
+	return visited
+}
+
+func loadRegistry(fs *flag.FlagSet, path string) (registry.Registry, error) {
+	if !flagVisited(fs, "file") {
+		var err error
+		if path, err = defaultConfigPath("hosts.json"); err != nil {
+			return registry.Registry{}, err
+		}
+	}
+	return registry.Load(path)
+}
+
+func parseFlags(fs *flag.FlagSet, args []string, usageOut io.Writer) (helped bool, err error) {
+	fs.SetOutput(io.Discard)
 	err = fs.Parse(args)
 	if errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(usageOut)
+		fs.Usage()
 		return true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("invalid flags for %s", fs.Name())
 	}
 	if fs.NArg() > 0 {
 		return false, fmt.Errorf("unexpected positional arguments (%d)", fs.NArg())
@@ -94,17 +128,27 @@ func parseFlags(fs *flag.FlagSet, args []string) (helped bool, err error) {
 
 func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	hostsPath := fs.String("hosts", filepath.Join(defaultConfigDir(), "hosts.json"), "path to hosts.json registry")
+	hostsPath := fs.String("hosts", "", hostsFileUsage)
 	tokensPath := fs.String("tokens", "", "path to per-host bearer tokens JSON (mode 0600 in 0700 dir)")
-	dbPath := fs.String("db", filepath.Join(defaultStateDir(), "fleetinator.db"), "path to SQLite WAL database")
+	dbPath := fs.String("db", "", dbUsage)
 	listen := fs.String("listen", "127.0.0.1:8325", "HTTP listen address")
 	shhwitchURL := fs.String("shhwitch-url", "http://127.0.0.1:8322/health", "shhwitch health URL (empty disables)")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
 	if *tokensPath == "" {
 		return errors.New("server requires --tokens <path>")
+	}
+	var err error
+	if !flagVisited(fs, "hosts") {
+		if *hostsPath, err = defaultConfigPath("hosts.json"); err != nil {
+			return err
+		}
+	}
+	if !flagVisited(fs, "db") {
+		if *dbPath, err = defaultDBPath(); err != nil {
+			return err
+		}
 	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
@@ -128,19 +172,18 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL)
 
-	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", *dbPath)
+	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", st.Path())
 	return srv.RunHTTP(runCtx, *listen)
 }
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	defaultHost, _ := os.Hostname()
 	defaultHost, _, _ = strings.Cut(defaultHost, ".")
 	host := fs.String("host", defaultHost, "short fleet host name")
 	serverURL := fs.String("server", "", "fleetinator server base URL")
 	tokenFile := fs.String("token-file", "", "path to host bearer token file (mode 0600)")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
 	if *tokenFile == "" {
@@ -164,12 +207,12 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	return ag.Run(ctx)
 }
 
-func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
+func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	serverURL := fs.String("server", "http://127.0.0.1:8325", "fleetinator server base URL")
 	tokenFile := fs.String("token-file", "", "path to bearer token file (mode 0600)")
 	asJSON := fs.Bool("json", false, "output raw JSON")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
 	if *tokenFile == "" {
@@ -240,15 +283,21 @@ func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
 	return tw.Flush()
 }
 
-func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
+func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
-	dbPath := fs.String("db", filepath.Join(defaultStateDir(), "fleetinator.db"), "source SQLite WAL database path")
+	dbPath := fs.String("db", "", dbUsage)
 	outPath := fs.String("out", "", "destination backup SQLite file path")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
 	if *outPath == "" {
 		return errors.New("backup requires --out <path>")
+	}
+	if !flagVisited(fs, "db") {
+		var err error
+		if *dbPath, err = defaultDBPath(); err != nil {
+			return err
+		}
 	}
 	st, err := store.OpenExisting(ctx, *dbPath)
 	if err != nil {
@@ -262,18 +311,18 @@ func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
 	return err
 }
 
-func runHosts(args []string, stdout io.Writer) error {
+func runHosts(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("expected hosts validate or hosts export")
 	}
 	switch args[0] {
 	case "validate":
 		fs := flag.NewFlagSet("hosts validate", flag.ContinueOnError)
-		path := fs.String("file", filepath.Join(defaultConfigDir(), "hosts.json"), "path to hosts.json")
-		if helped, err := parseFlags(fs, args[1:]); err != nil || helped {
+		path := fs.String("file", "", hostsFileUsage)
+		if helped, err := parseFlags(fs, args[1:], stderr); err != nil || helped {
 			return err
 		}
-		reg, err := registry.Load(*path)
+		reg, err := loadRegistry(fs, *path)
 		if err != nil {
 			return err
 		}
@@ -281,12 +330,12 @@ func runHosts(args []string, stdout io.Writer) error {
 		return err
 	case "export":
 		fs := flag.NewFlagSet("hosts export", flag.ContinueOnError)
-		path := fs.String("file", filepath.Join(defaultConfigDir(), "hosts.json"), "path to hosts.json")
+		path := fs.String("file", "", hostsFileUsage)
 		format := fs.String("format", "", "export format: workflow-hosts or data-retention")
-		if helped, err := parseFlags(fs, args[1:]); err != nil || helped {
+		if helped, err := parseFlags(fs, args[1:], stderr); err != nil || helped {
 			return err
 		}
-		reg, err := registry.Load(*path)
+		reg, err := loadRegistry(fs, *path)
 		if err != nil {
 			return err
 		}

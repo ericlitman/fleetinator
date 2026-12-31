@@ -108,7 +108,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fleetinator-agent.plist
 
 `fleetinator backup` works while the server runs. It verifies every backup before publishing it. The destination directory must exist, and the destination file must not.
 
-`server` and `backup` require the directory of `--db` and the directory of `--out` to be owned by the user that runs `fleetinator`, with mode `0700`. `server` creates a missing `--db` directory with mode `0700`.
+`server` and `backup` require the directory of `--db` and the directory of `--out` to be owned by the user that runs `fleetinator`, with mode `0700`. `server` creates a missing `--db` directory with mode `0700`. Every directory above them must be owned by root or that user, and must not be group- or world-writable unless it has the sticky bit, as `/tmp` does.
 
 To restore a backup, run these steps in one shell:
 
@@ -118,21 +118,24 @@ To restore a backup, run these steps in one shell:
    systemctl --user stop fleetinator-server
    ```
 
-2. Set `BACKUP` to the backup file and `DB` to the database that the server uses. If the server runs with `--db`, set `DB` to the absolute path of that file. Otherwise, use the default path, with the `XDG_STATE_HOME` value of the server:
+2. Set `BACKUP` to the backup file, `DB` to the `db=` path that the server logged when it started, and `LISTEN` to the `--listen` address of the server (default `127.0.0.1:8325`). The `db=` path is the `--db` file. Without `--db`, it is `$XDG_STATE_HOME/fleetinator/fleetinator.db` when the `XDG_STATE_HOME` value of the server is an absolute path, otherwise `~/.local/state/fleetinator/fleetinator.db`.
 
    ```sh
    BACKUP=/path/to/backup.db
-   case "$XDG_STATE_HOME" in
-     /*) DB="$XDG_STATE_HOME/fleetinator/fleetinator.db" ;;
-     *) DB="$HOME/.local/state/fleetinator/fleetinator.db" ;;
-   esac
+   DB=/path/to/fleetinator.db
+   LISTEN=127.0.0.1:8325
    ```
 
-3. Stage the backup next to the database, move the old database and its sidecar files into a recovery directory, then move the staged backup into place. SQLite would otherwise apply the old sidecar files to the restored database.
+3. Stage the backup next to the database and verify the staged copy with `sqlite3`. Then move the old database and its sidecar files into a recovery directory, and move the staged backup into place. SQLite would otherwise apply the old sidecar files to the restored database.
 
    ```sh
    STAGE_DIR="$(mktemp -d "$(dirname "$DB")/.restore-XXXXXX")" &&
      install -m 600 -- "$BACKUP" "$STAGE_DIR/fleetinator.db" &&
+     [ -s "$STAGE_DIR/fleetinator.db" ] &&
+     INTEGRITY="$(sqlite3 "$STAGE_DIR/fleetinator.db" 'PRAGMA integrity_check;')" &&
+     [ "$INTEGRITY" = ok ] &&
+     FOREIGN_KEYS="$(sqlite3 "$STAGE_DIR/fleetinator.db" 'PRAGMA foreign_key_check;')" &&
+     [ -z "$FOREIGN_KEYS" ] &&
      PRE_DIR="$(mktemp -d "$(dirname "$DB")/.pre-restore-XXXXXX")" &&
      (
        for file in "$DB" "$DB-wal" "$DB-shm" "$DB-journal"; do
@@ -140,20 +143,17 @@ To restore a backup, run these steps in one shell:
        done
      ) &&
      mv -- "$STAGE_DIR/fleetinator.db" "$DB" &&
-     rmdir -- "$STAGE_DIR"
+     rmdir -- "$STAGE_DIR" &&
+     echo "restored $DB"
    ```
 
-   If this step prints an error, do not continue. After a failed copy, the database and its sidecar files are unchanged. After a failed move, `$PRE_DIR` holds the files that were moved.
+   If this step does not print `restored`, do not continue. After a failed copy or verification, the database and its sidecar files are unchanged. After a failed move, `$PRE_DIR` holds the files that were moved.
 
 4. Start the server and check its health.
 
    ```sh
    systemctl --user start fleetinator-server
-   curl -sf --retry 5 --retry-connrefused http://127.0.0.1:8325/health
+   curl -sf --retry 5 --retry-connrefused "http://$LISTEN/health"
    ```
 
-5. Only after the health check succeeds, remove the recovery directory. Until then, `$PRE_DIR` holds the old database.
-
-   ```sh
-   rm -r -- "$PRE_DIR"
-   ```
+   `/health` does not check the restored data. Keep `$PRE_DIR` until you have verified the contents of the restored database and no longer need the old one.
