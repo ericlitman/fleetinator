@@ -13,9 +13,11 @@ import (
 )
 
 type Collector struct {
-	Host       string
-	prevCPU    cpuSample
-	hasPrevCPU bool
+	Host string
+	// SimlockPath overrides the search for the macOS simlock binary.
+	SimlockPath string
+	prevCPU     cpuSample
+	hasPrevCPU  bool
 }
 
 type cpuSample struct {
@@ -35,11 +37,14 @@ func (c *Collector) Collect(ctx context.Context) HostReport {
 		Disks:     collectDisks(home, "/Volumes/CI"),
 	}
 	c.collectOS(ctx, &rep)
-	slots, err := ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
+	holders, err := ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
 	if err != nil {
 		rep.HeavySlotError = err.Error()
 	}
-	rep.HeavySlots = slots
+	rep.HeavySlotHolders = holders
+	for _, holder := range holders {
+		rep.HeavySlots = append(rep.HeavySlots, holder.Slot)
+	}
 	return rep
 }
 

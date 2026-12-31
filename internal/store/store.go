@@ -165,9 +165,12 @@ func checkExistingAt(dirFD int, base string, makePrivate bool) error {
 	return nil
 }
 
+const connectionParams = "&_txlock=immediate" +
+	"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
+
 func sqliteURI(absPath, mode string) string {
 	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(absPath)
-	return "file:" + escaped + "?mode=" + mode
+	return "file:" + escaped + "?mode=" + mode + connectionParams
 }
 
 func openDB(ctx context.Context, path string, create bool) (*Store, error) {
@@ -178,10 +181,8 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	defer func() { _ = unix.Close(dirFD) }()
 
 	mode := "rw"
-	pragmas := []string{"PRAGMA foreign_keys=ON;", "PRAGMA synchronous=FULL;"}
 	if create {
 		mode = "rwc"
-		pragmas = []string{"PRAGMA journal_mode=WAL;", "PRAGMA foreign_keys=ON;", "PRAGMA synchronous=FULL;"}
 		err = createPrivateAt(dirFD, base)
 	}
 	if !create || errors.Is(err, unix.EEXIST) {
@@ -197,13 +198,29 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
-		}
+	st := &Store{db: db}
+	if create {
+		err = st.initialize(ctx)
+	} else {
+		err = st.Ping(ctx)
 	}
-	return &Store{db: db}, nil
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	return st, nil
+}
+
+func (s *Store) initialize(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA journal_mode=WAL;"); err != nil {
+		return fmt.Errorf("enable WAL: %w", err)
+	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			return fmt.Errorf("create schema: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) Close() error {

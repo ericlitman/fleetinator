@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,12 +11,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
-	"time"
 
 	"github.com/ericlitman/fleetinator/internal/agent"
 	"github.com/ericlitman/fleetinator/internal/auth"
@@ -47,6 +48,16 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 		return runBackup(ctx, args[1:], stdout, stderr)
 	case "hosts":
 		return runHosts(args[1:], stdout, stderr)
+	case "drain":
+		return runDrain(ctx, args[1:], stdout, stderr)
+	case "undrain":
+		return runUndrain(ctx, args[1:], stdout, stderr)
+	case "pick":
+		return runPick(ctx, args[1:], stdout, stderr)
+	case "decisions":
+		return runDecisions(ctx, args[1:], stdout, stderr)
+	case "worker":
+		return runWorker(ctx, args[1:], stdout, stderr)
 	default:
 		printUsage(stderr)
 		return errors.New("unknown command")
@@ -59,12 +70,17 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage: fleetinator <command> [flags]
 
 Commands:
-  server   Run the fleetinator control-plane server
-  agent    Run the per-host telemetry agent
-  status   Show live fleet status from fleetinator server
-  backup   Take and verify a WAL-safe SQLite backup
-  hosts    Validate or export the authoritative hosts registry
-  version  Print build version`)
+  server     Run the fleetinator control-plane server
+  agent      Run the per-host telemetry agent
+  status     Show live fleet status from fleetinator server
+  pick       Preview where a workload would be placed
+  decisions  Show the placement audit log
+  drain      Stop new placements on a host
+  undrain    Allow placements on a drained host
+  worker     Force-release a stuck worker slot
+  backup     Take and verify a WAL-safe SQLite backup
+  hosts      Validate or export the authoritative hosts registry
+  version    Print build version`)
 }
 
 func defaultConfigPath(name string) (string, error) {
@@ -124,6 +140,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	hostsPath := fs.String("hosts", "", hostsFileUsage)
 	tokensPath := fs.String("tokens", "", "path to per-host bearer tokens JSON (mode 0600 in 0700 dir)")
+	agingRate := fs.Float64("aging-rate", 1.0/60, "priority levels a queued request gains per second of waiting")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
@@ -148,7 +165,12 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	defer func() { _ = st.Close() }()
 
 	cache := telemetry.NewCache(nil)
-	srv, err := server.New(server.Config{HostsPath: *hostsPath, TokensPath: *tokensPath}, st, cache)
+	srv, err := server.New(server.Config{
+		HostsPath:  *hostsPath,
+		TokensPath: *tokensPath,
+		AgingRate:  *agingRate,
+		Logger:     logger,
+	}, st, cache)
 	if err != nil {
 		return err
 	}
@@ -156,10 +178,30 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
+	hangups := make(chan os.Signal, 1)
+	signal.Notify(hangups, syscall.SIGHUP)
+	defer signal.Stop(hangups)
+	go reloadOnHangup(runCtx, hangups, srv, logger)
+
 	cache.StartShhwitchPoller(runCtx, nil, "http://127.0.0.1:8322/health")
 
 	logger.Info("starting fleetinator server", "listen", "127.0.0.1:8325")
 	return srv.RunHTTP(runCtx, "127.0.0.1:8325")
+}
+
+func reloadOnHangup(ctx context.Context, hangups <-chan os.Signal, srv *server.Server, logger *slog.Logger) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hangups:
+			if err := srv.Reload(); err != nil {
+				logger.Error("reload failed; keeping the previous hosts and tokens", "err", err)
+			} else {
+				logger.Info("reloaded hosts and tokens")
+			}
+		}
+	}
 }
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
@@ -169,6 +211,7 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	host := fs.String("host", defaultHost, "short fleet host name")
 	serverURL := fs.String("server", "", "fleetinator server base URL")
 	tokenFile := fs.String("token-file", "", "path to host bearer token file (mode 0600)")
+	simlockPath := fs.String("simlock", "", "path to the simlock binary on macOS (default ~/.local/bin/simlock, then PATH)")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
@@ -181,10 +224,11 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	ag, err := agent.New(agent.Config{
-		Host:      *host,
-		ServerURL: *serverURL,
-		Token:     token,
-		Logger:    logger,
+		Host:        *host,
+		ServerURL:   *serverURL,
+		Token:       token,
+		SimlockPath: *simlockPath,
+		Logger:      logger,
 	})
 	if err != nil {
 		return err
@@ -195,43 +239,14 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	serverURL := fs.String("server", "http://127.0.0.1:8325", "fleetinator server base URL")
-	tokenFile := fs.String("token-file", "", "path to bearer token file (mode 0600)")
+	client := operatorFlags(fs)
 	asJSON := fs.Bool("json", false, "output raw JSON")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
-	if *tokenFile == "" {
-		return errors.New("status requires --token-file <path>")
-	}
-	token, err := auth.ReadTokenFile(*tokenFile)
+	body, err := client.get(ctx, nil, "status")
 	if err != nil {
 		return err
-	}
-	endpoint, err := auth.BuildAuthenticatedEndpointURL(*serverURL, "v1", "status")
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return errors.New(auth.SanitizeError(err))
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	client := &http.Client{
-		Timeout:       5 * time.Second,
-		CheckRedirect: auth.DisallowRedirects,
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New(auth.SanitizeError(err))
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if *asJSON {
 		_, err = stdout.Write(body)
@@ -242,9 +257,12 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "HOST\tOS\tFRESHNESS\tCPU%\tMEM_AVAIL\tDISK_FREE\tHEAVY\tSHHWITCH")
+	_, _ = fmt.Fprintln(tw, "HOST\tOS\tFRESHNESS\tDRAINED\tACTIVE\tUNKNOWN\tCPU%\tMEM_AVAIL\tDISK_FREE\tHEAVY(LEASED+UNLEASED)\tPRESSURE\tSIMS\tSHHWITCH")
 	for _, h := range st.Hosts {
-		cpuStr, memStr, diskStr, heavyStr, shhStr := "-", "-", "-", "-", "-"
+		drainedStr, cpuStr, memStr, diskStr, heavyStr, pressureStr, simStr, shhStr := "-", "-", "-", "-", "-", "-", "-", "-"
+		if h.Drained {
+			drainedStr = "yes"
+		}
 		if h.Telemetry != nil {
 			if h.Telemetry.CPUUsedPercent != nil {
 				cpuStr = fmt.Sprintf("%.1f%%", *h.Telemetry.CPUUsedPercent)
@@ -257,14 +275,23 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			}
 			heavyStr = "err"
 			if h.Telemetry.HeavySlotError == "" {
-				heavyStr = fmt.Sprintf("%d/%d", len(h.Telemetry.HeavySlots), h.Config.HeavyRunSlots)
+				heavyStr = fmt.Sprintf("%d+%d/%d", h.LeasedHeavySlots, h.UnleasedHeavySlots, h.Config.HeavyRunSlots)
+			}
+			if h.Pressure != nil {
+				pressureStr = cmp.Or(string(h.Pressure.Level), "err")
+			}
+			if h.Telemetry.SimlockError != "" {
+				simStr = "err"
+			} else if h.Simlock != nil {
+				simStr = fmt.Sprintf("%d/%d", h.Simlock.Running+h.Simlock.Reserved, h.Simlock.MaxRunning)
 			}
 		}
 		if h.Shhwitch != nil {
 			shhStr = h.Shhwitch.State
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			h.Config.Host, h.Config.OS, h.Freshness, cpuStr, memStr, diskStr, heavyStr, shhStr)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			h.Config.Host, h.Config.OS, h.Freshness, drainedStr, h.ActiveReservations, h.UnknownCount,
+			cpuStr, memStr, diskStr, heavyStr, pressureStr, simStr, shhStr)
 	}
 	return tw.Flush()
 }

@@ -3,16 +3,21 @@
 package telemetry
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-func ProbeHeavySlots(dir string) ([]int, error) {
+func ProbeHeavySlots(dir string) ([]SlotHolder, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -20,13 +25,13 @@ func ProbeHeavySlots(dir string) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	var slots []int
+	var holders []SlotHolder
 	for _, entry := range entries {
 		slot, ok := parseNumericSlotName(entry.Name())
 		if !ok || entry.IsDir() {
 			continue
 		}
-		held, err := isLocked(filepath.Join(dir, entry.Name()))
+		content, held, err := readIfLocked(filepath.Join(dir, entry.Name()))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -34,11 +39,11 @@ func ProbeHeavySlots(dir string) ([]int, error) {
 			return nil, err
 		}
 		if held {
-			slots = append(slots, slot)
+			holders = append(holders, parseSlotHolder(slot, content))
 		}
 	}
-	slices.Sort(slots)
-	return slots, nil
+	slices.SortFunc(holders, func(a, b SlotHolder) int { return cmp.Compare(a.Slot, b.Slot) })
+	return holders, nil
 }
 
 func parseNumericSlotName(name string) (int, bool) {
@@ -49,19 +54,46 @@ func parseNumericSlotName(name string) (int, bool) {
 	return n, true
 }
 
-func isLocked(path string) (bool, error) {
+func parseSlotHolder(slot int, content []byte) SlotHolder {
+	content = bytes.TrimSpace(content)
+	if !bytes.HasPrefix(content, []byte("{")) {
+		text := string(content)
+		if i := strings.LastIndex(text, " since "); i >= 0 {
+			text = text[:i]
+		}
+		return SlotHolder{Slot: slot, Label: text, Legacy: true}
+	}
+	var meta struct {
+		PID     int    `json:"pid"`
+		Label   string `json:"label"`
+		LeaseID string `json:"leaseId"`
+		CWD     string `json:"cwd"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(content))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&meta); err != nil || meta.PID <= 0 {
+		return SlotHolder{Slot: slot, Malformed: true}
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return SlotHolder{Slot: slot, Malformed: true}
+	}
+	return SlotHolder{Slot: slot, PID: meta.PID, Label: meta.Label, LeaseID: meta.LeaseID, CWD: meta.CWD}
+}
+
+func readIfLocked(path string) (content []byte, held bool, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	defer func() { _ = f.Close() }()
 
 	err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 	if errors.Is(err, unix.EWOULDBLOCK) {
-		return true, nil
+		content, err = io.ReadAll(f)
+		return content, true, err
 	}
 	if err != nil {
-		return false, &os.PathError{Op: "flock", Path: path, Err: err}
+		return nil, false, &os.PathError{Op: "flock", Path: path, Err: err}
 	}
-	return false, unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	return nil, false, unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }

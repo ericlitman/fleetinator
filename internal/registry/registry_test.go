@@ -113,6 +113,21 @@ func TestValidateRejectsUnsafeAndReservedHostNames(t *testing.T) {
 	}
 }
 
+func TestValidateSimUser(t *testing.T) {
+	for _, tc := range []struct {
+		os, simUser string
+		ok          bool
+	}{
+		{"darwin", "", true}, {"darwin", "ericlitman", true}, {"darwin", "unfret", true},
+		{"darwin", "other", false}, {"linux", "", true}, {"linux", "unfret", false},
+	} {
+		raw := []byte(`{"version":1,"hosts":[{"host":"h","weight":0,"os":"` + tc.os + `","simUser":"` + tc.simUser + `"}]}`)
+		if _, err := Parse(raw); (err == nil) != tc.ok {
+			t.Errorf("os %s simUser %q: expected ok=%v, got %v", tc.os, tc.simUser, tc.ok, err)
+		}
+	}
+}
+
 func TestExportWorkflowHostsAndDataRetention(t *testing.T) {
 	reg, err := Parse(sampleJSON())
 	if err != nil {

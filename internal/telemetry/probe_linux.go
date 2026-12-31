@@ -5,7 +5,10 @@ package telemetry
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +35,72 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		rep.MemAvailGB = &availGB
 		rep.MemAvailRatio = &ratio
 	}
+	rep.Pressure = readLinuxPressure("/proc/pressure")
+}
+
+const systemdOOMDDefaultPressureLimit = 60
+
+func readLinuxPressure(dir string) *PressureSnapshot {
+	snap := &PressureSnapshot{}
+	for _, resource := range []struct {
+		name    string
+		reading **PressureReading
+	}{{"cpu", &snap.CPU}, {"memory", &snap.Memory}, {"io", &snap.IO}} {
+		raw, err := os.ReadFile(filepath.Join(dir, resource.name))
+		if err != nil {
+			snap.Error = err.Error()
+			return snap
+		}
+		if *resource.reading, err = parseLinuxPressure(string(raw)); err != nil {
+			snap.Error = fmt.Sprintf("parse %s pressure: %v", resource.name, err)
+			return snap
+		}
+	}
+	snap.Level = classifyLinuxPressure(*snap.CPU, *snap.Memory, *snap.IO)
+	return snap
+}
+
+func classifyLinuxPressure(readings ...PressureReading) PressureLevel {
+	level := PressureNormal
+	for _, r := range readings {
+		if r.FullAvg10 >= systemdOOMDDefaultPressureLimit {
+			return PressureSevere
+		}
+		if r.SomeAvg10 >= systemdOOMDDefaultPressureLimit {
+			level = PressureElevated
+		}
+	}
+	return level
+}
+
+func parseLinuxPressure(raw string) (*PressureReading, error) {
+	var reading PressureReading
+	hasSome := false
+	for line := range strings.Lines(raw) {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, ok := strings.CutPrefix(fields[1], "avg10=")
+		if !ok {
+			return nil, fmt.Errorf("unexpected line %q", strings.TrimSpace(line))
+		}
+		avg10, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return nil, err
+		}
+		switch fields[0] {
+		case "some":
+			reading.SomeAvg10 = avg10
+			hasSome = true
+		case "full":
+			reading.FullAvg10 = avg10
+		}
+	}
+	if !hasSome {
+		return nil, errors.New("missing some avg10")
+	}
+	return &reading, nil
 }
 
 func cpuUsedPercent(prev, curr cpuSample) (float64, bool) {

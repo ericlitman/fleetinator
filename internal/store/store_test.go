@@ -4,11 +4,15 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"syscall"
 	"testing"
+
+	"github.com/ericlitman/fleetinator/internal/scorer"
 )
 
 func privateTempDir(t *testing.T) string {
@@ -51,6 +55,35 @@ func readNotes(t *testing.T, st *Store) []string {
 	return got
 }
 
+func dumpTable(t *testing.T, st *Store, table string) []string {
+	t.Helper()
+	rows, err := st.db.Query(`SELECT * FROM ` + table + ` ORDER BY 1`)
+	if err != nil {
+		t.Fatalf("query %s: %v", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns of %s: %v", table, err)
+	}
+	var out []string
+	for rows.Next() {
+		values := make([]any, len(columns))
+		targets := make([]any, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			t.Fatalf("scan %s: %v", table, err)
+		}
+		out = append(out, fmt.Sprintf("%v", values))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	return out
+}
+
 func requireMode(t *testing.T, path string, want os.FileMode) os.FileInfo {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -76,6 +109,15 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	var syncMode int
 	if err := st.db.QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil || syncMode != 2 {
 		t.Fatalf("expected synchronous=FULL (2), got %d err=%v", syncMode, err)
+	}
+
+	placed := []Reservation{
+		reserve(t, st, ciRequest("worker")),
+		reserve(t, st, ReservationRequest{IdempotencyKey: "heartbeat", WorktreePath: "/w/tree"}),
+		reserve(t, st, ReservationRequest{IdempotencyKey: "cloud", ResourceVector: scorer.ResourceVector{CPUCores: 99, Overflow: "cloud"}}),
+	}
+	if err := st.Drain(ctx, "linux-2", "maintenance", testNow); err != nil {
+		t.Fatalf("Drain: %v", err)
 	}
 
 	want := []string{"checkpointed", "wal only"}
@@ -126,6 +168,21 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	defer func() { _ = restored.Close() }()
 	if got := readNotes(t, restored); !slices.Equal(got, want) {
 		t.Fatalf("expected restored rows %q, got %q", want, got)
+	}
+
+	for _, res := range placed {
+		if got, err := restored.Reservation(ctx, res.ID); err != nil || !reflect.DeepEqual(got, res) {
+			t.Fatalf("expected restored reservation %+v, got %+v err=%v", res, got, err)
+		}
+	}
+	for _, table := range []string{"reservations", "workers", "assignments", "host_drains", "placement_decisions"} {
+		before, after := dumpTable(t, st, table), dumpTable(t, restored, table)
+		if len(before) == 0 || !slices.Equal(before, after) {
+			t.Fatalf("%s: expected restored rows %q, got %q", table, before, after)
+		}
+	}
+	if _, err := restored.db.Exec(`DELETE FROM reservations`); err == nil {
+		t.Fatal("expected foreign keys to be enforced on the restored database")
 	}
 
 	violatingPath := filepath.Join(dir, "violating.db")

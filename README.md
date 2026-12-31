@@ -12,22 +12,56 @@ CGO_ENABLED=0 go build .
 
 ## Subcommands
 
-- `fleetinator server --hosts <hosts.json> --tokens <tokens.json>`
-- `fleetinator agent --host <name> --server <url> --token-file <host.token>`
+- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> [--aging-rate <levels per second>]`
+- `fleetinator agent --host <name> --server <url> --token-file <host.token> [--simlock <path>]`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
+- `fleetinator pick --workload <kind> [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--prefer-linux] [--allow-mac-spill] [--json]`
+- `fleetinator decisions [--host <host>] [--limit <n>] [--json]`
+- `fleetinator drain <host> [--reason <text>]`
+- `fleetinator undrain <host>`
+- `fleetinator worker force-release <worker-id> [--reason <text>]`
 - `fleetinator backup --out <backup.db>`
 - `fleetinator hosts validate --file <hosts.json>`
 - `fleetinator hosts export --file <hosts.json> --format workflow-hosts|data-retention`
 
-The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup; restart it to apply changes.
+`pick`, `decisions`, `drain`, `undrain` and `worker force-release` take `--server <url>` and `--token-file <operator.token>`, like `status`.
+
+The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup and again on `SIGHUP`. If either file is invalid, the server logs the error and keeps the previous contents of both.
+
+## Placement API
+
+All requests take the operator token, except `confirm-exit`, which takes the token of the worker's host.
+
+| Request | Effect |
+| --- | --- |
+| `POST /v1/reservations` | Places, queues, overflows or rejects a request |
+| `GET /v1/reservations/{id}` | Returns the current reservation |
+| `POST /v1/assignments/{id}/heartbeat` | Keeps a `heartbeat` assignment active |
+| `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
+| `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup |
+| `POST /v1/workers/{id}/force-release` | Frees a worker slot without host confirmation |
+| `POST /v1/pick` | Previews a placement and records nothing |
+| `POST /v1/hosts/{host}/drain`, `/undrain` | Stops or allows new placements on a host |
+| `GET /v1/decisions?host=&workloadKind=&limit=` | Returns the placement audit log |
+
+A reservation request looks like this:
+
+```json
+{"idempotencyKey": "run-42", "workloadKind": "run-these", "basePriority": 4, "cpuCores": 4, "memGb": 8, "worktreePath": "/home/me/worktrees/run-42", "preferLinux": true, "allowMacSpill": true}
+```
+
+- `basePriority` is `1` (highest) to `5`. A queued request gains `--aging-rate` levels per second, one level per minute by default.
+- `idempotencyKey` returns the stored reservation on every replay, including `failed` and `overflowed` ones. Reusing a key with a different request returns HTTP `409`. Use a new key to try a failed request again.
+- `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
+- A host with `unknown` work keeps that capacity reserved and takes no new placements.
 
 ## Authentication and limits
 
-- `server` requires `--tokens`. `tokens.json` maps each host name to its telemetry bearer token (`POST /v1/telemetry/{host}`) and `"operator"` to the fleet status bearer token (`GET /v1/status`). `operator` is not a valid host name.
-- `agent` and `status` require `--token-file`, a file that holds one token.
+- `server` requires `--tokens`. `tokens.json` maps each host name to its telemetry bearer token (`POST /v1/telemetry/{host}`) and `"operator"` to the operator bearer token (every other `/v1` request, except as listed above). `operator` is not a valid host name.
+- `agent` and the operator commands require `--token-file`, a file that holds one token.
 - `tokens.json` and token files must be owned by the user that runs `fleetinator`, with mode `0600`. The directory of `tokens.json` must have the same owner and mode `0700`.
-- `agent` and `status` send tokens only to an `https://` URL or to `http://` with a loopback IP address, such as `http://127.0.0.1:8325`. They reject `http://localhost`, URLs with embedded credentials, and HTTP redirects.
-- `POST /v1/telemetry/{host}` rejects request bodies larger than 4 MiB with HTTP `413`.
+- `agent` and the operator commands send tokens only to an `https://` URL or to `http://` with a loopback IP address, such as `http://127.0.0.1:8325`. They reject `http://localhost`, URLs with embedded credentials, and HTTP redirects.
+- The server rejects request bodies larger than 4 MiB with HTTP `413`.
 
 ## Deploy the server
 
@@ -45,6 +79,7 @@ Description=fleetinator server
 
 [Service]
 ExecStart=%h/.local/bin/fleetinator server --tokens %h/.config/fleetinator/tokens.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 
 [Install]
@@ -59,9 +94,11 @@ systemctl --user enable --now fleetinator-server
 loginctl enable-linger
 ```
 
+Apply changes to `hosts.json` or `tokens.json` with `systemctl --user reload fleetinator-server`, then check its journal for `reloaded hosts and tokens`.
+
 ## Deploy an agent
 
-On Linux, use the same unit as `fleetinator-agent.service` with this command:
+On Linux, use the same unit as `fleetinator-agent.service`, without `ExecReload`, and with this command:
 
 ```ini
 ExecStart=%h/.local/bin/fleetinator agent --host <name> --server https://<server-host>:8325 --token-file %h/.config/fleetinator/token
@@ -91,6 +128,10 @@ On macOS, save this file as `~/Library/LaunchAgents/fleetinator-agent.plist`. Re
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LowPriorityIO</key>
+  <false/>
   <key>StandardErrorPath</key>
   <string>/Users/USER/Library/Logs/fleetinator-agent.log</string>
 </dict>

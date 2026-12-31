@@ -59,3 +59,24 @@ func TestParseDarwinIostatCPU(t *testing.T) {
 		})
 	}
 }
+
+func TestParseDarwinPressure(t *testing.T) {
+	for out, want := range map[string]PressureLevel{"1": PressureNormal, "2": PressureElevated, "4": PressureSevere, "3": "", "": ""} {
+		snap := parseDarwinPressure(out)
+		if snap.Level != want || (snap.Error == "") != (want != "") {
+			t.Errorf("level %q: got %+v, want %q", out, snap, want)
+		}
+	}
+}
+
+func TestParseSimlockStatus(t *testing.T) {
+	raw := `{"devices":[],"capacity":{"ios":{"running":2,"maxRunning":12,"reserved":1,"overLimit":false,"limit":16,"warm":1,"used":2},"global":{"running":3}}}`
+	if got, err := parseSimlockStatus([]byte(raw)); err != nil || *got != (SimlockStatus{Running: 2, Reserved: 1, MaxRunning: 12, MaxDevices: 16}) {
+		t.Errorf("got %+v err=%v", got, err)
+	}
+	for _, bad := range []string{``, `{}`, `{"capacity":{"ios":{"running":2,"maxRunning":12,"limit":16}}}`} {
+		if got, err := parseSimlockStatus([]byte(bad)); err == nil {
+			t.Errorf("expected %q to be rejected, got %+v", bad, got)
+		}
+	}
+}

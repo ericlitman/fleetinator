@@ -56,6 +56,7 @@ type HostConfig struct {
 	Quotas            map[string]string   `json:"quotas,omitempty"`
 	SimBootGate       int                 `json:"simBootGate,omitempty"`
 	Simlock           *SimlockConfig      `json:"simlock,omitempty"`
+	SimUser           string              `json:"simUser,omitempty"`
 }
 
 type DockerConfig struct {
@@ -123,6 +124,12 @@ func (r Registry) Validate() error {
 		seen[h.Host] = true
 		if h.OS != "linux" && h.OS != "darwin" {
 			return fmt.Errorf("host %q: os must be linux or darwin, got %q", h.Host, h.OS)
+		}
+		if h.SimUser != "" && h.SimUser != "ericlitman" && h.SimUser != "unfret" {
+			return fmt.Errorf("host %q: simUser must be ericlitman or unfret, got %q", h.Host, h.SimUser)
+		}
+		if h.SimUser != "" && h.OS != "darwin" {
+			return fmt.Errorf("host %q: simUser requires os darwin", h.Host)
 		}
 		if h.Weight < 0 {
 			return fmt.Errorf("host %q: weight must be >= 0, got %d", h.Host, h.Weight)
