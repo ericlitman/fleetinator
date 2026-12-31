@@ -165,11 +165,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	host := r.PathValue("host")
-	if _, known := s.reg.Host(host); !known {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("unknown host %q", host)})
-		return
-	}
-	if !s.authorized(r, host) {
+	if _, known := s.reg.Host(host); !known || !s.authorized(r, host) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}

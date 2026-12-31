@@ -49,14 +49,11 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 		return runHosts(args[1:], stdout, stderr)
 	default:
 		printUsage(stderr)
-		return fmt.Errorf("unknown command %q", args[0])
+		return errors.New("unknown command")
 	}
 }
 
-const (
-	hostsFileUsage = "path to hosts.json registry (default ~/.config/fleetinator/hosts.json)"
-	dbUsage        = "path to SQLite WAL database (default $XDG_STATE_HOME/fleetinator/fleetinator.db, or ~/.local/state/fleetinator/fleetinator.db)"
-)
+const hostsFileUsage = "path to hosts.json registry (default ~/.config/fleetinator/hosts.json)"
 
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage: fleetinator <command> [flags]
@@ -79,9 +76,6 @@ func defaultConfigPath(name string) (string, error) {
 }
 
 func defaultDBPath() (string, error) {
-	if xdg := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(xdg) {
-		return strings.TrimRight(xdg, string(filepath.Separator)) + "/fleetinator/fleetinator.db", nil
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve default state path: %w", err)
@@ -130,7 +124,6 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	hostsPath := fs.String("hosts", "", hostsFileUsage)
 	tokensPath := fs.String("tokens", "", "path to per-host bearer tokens JSON (mode 0600 in 0700 dir)")
-	dbPath := fs.String("db", "", dbUsage)
 	listen := fs.String("listen", "127.0.0.1:8325", "HTTP listen address")
 	shhwitchURL := fs.String("shhwitch-url", "http://127.0.0.1:8322/health", "shhwitch health URL (empty disables)")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
@@ -139,20 +132,18 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	if *tokensPath == "" {
 		return errors.New("server requires --tokens <path>")
 	}
-	var err error
+	dbPath, err := defaultDBPath()
+	if err != nil {
+		return err
+	}
 	if !flagVisited(fs, "hosts") {
 		if *hostsPath, err = defaultConfigPath("hosts.json"); err != nil {
 			return err
 		}
 	}
-	if !flagVisited(fs, "db") {
-		if *dbPath, err = defaultDBPath(); err != nil {
-			return err
-		}
-	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
-	st, err := store.Open(ctx, *dbPath)
+	st, err := store.Open(ctx, dbPath)
 	if err != nil {
 		return err
 	}
@@ -172,7 +163,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL)
 
-	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", st.Path())
+	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", dbPath)
 	return srv.RunHTTP(runCtx, *listen)
 }
 
@@ -285,7 +276,6 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
-	dbPath := fs.String("db", "", dbUsage)
 	outPath := fs.String("out", "", "destination backup SQLite file path")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
@@ -293,13 +283,11 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if *outPath == "" {
 		return errors.New("backup requires --out <path>")
 	}
-	if !flagVisited(fs, "db") {
-		var err error
-		if *dbPath, err = defaultDBPath(); err != nil {
-			return err
-		}
+	dbPath, err := defaultDBPath()
+	if err != nil {
+		return err
 	}
-	st, err := store.OpenExisting(ctx, *dbPath)
+	st, err := store.OpenExisting(ctx, dbPath)
 	if err != nil {
 		return err
 	}
@@ -346,7 +334,7 @@ func runHosts(args []string, stdout, stderr io.Writer) error {
 		case "data-retention":
 			out, err = reg.ExportDataRetention()
 		default:
-			return fmt.Errorf("unsupported export format %q (expected workflow-hosts or data-retention)", *format)
+			return errors.New("unsupported export format (expected workflow-hosts or data-retention)")
 		}
 		if err != nil {
 			return err
@@ -354,6 +342,6 @@ func runHosts(args []string, stdout, stderr io.Writer) error {
 		_, err = stdout.Write(out)
 		return err
 	default:
-		return fmt.Errorf("unknown hosts subcommand %q", args[0])
+		return errors.New("unknown hosts subcommand")
 	}
 }

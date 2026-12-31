@@ -12,10 +12,10 @@ CGO_ENABLED=0 go build .
 
 ## Subcommands
 
-- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> --db <fleetinator.db> --listen 127.0.0.1:8325`
+- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> --listen 127.0.0.1:8325`
 - `fleetinator agent --host <name> --server <url> --token-file <host.token>`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
-- `fleetinator backup --db <fleetinator.db> --out <backup.db>`
+- `fleetinator backup --out <backup.db>`
 - `fleetinator hosts validate --file <hosts.json>`
 - `fleetinator hosts export --file <hosts.json> --format workflow-hosts|data-retention`
 
@@ -108,7 +108,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fleetinator-agent.plist
 
 `fleetinator backup` works while the server runs. It verifies every backup before publishing it. The destination directory must exist, and the destination file must not.
 
-`server` and `backup` require the directory of `--db` and the directory of `--out` to be owned by the user that runs `fleetinator`, with mode `0700`. `server` creates a missing `--db` directory with mode `0700`. Every directory above them must be owned by root or that user, and must not be group- or world-writable unless it has the sticky bit, as `/tmp` does.
+`server` stores its SQLite WAL database at `~/.local/state/fleetinator/fleetinator.db` and creates a missing state directory with mode `0700`. `server` and `backup` require the state directory and the directory of `--out` to be owned by the user that runs `fleetinator`, with mode `0700`.
 
 To restore a backup, run these steps in one shell:
 
@@ -118,11 +118,11 @@ To restore a backup, run these steps in one shell:
    systemctl --user stop fleetinator-server
    ```
 
-2. Set `BACKUP` to the backup file, `DB` to the `db=` path that the server logged when it started, and `LISTEN` to the `--listen` address of the server (default `127.0.0.1:8325`). The `db=` path is the `--db` file. Without `--db`, it is `$XDG_STATE_HOME/fleetinator/fleetinator.db` when the `XDG_STATE_HOME` value of the server is an absolute path, otherwise `~/.local/state/fleetinator/fleetinator.db`.
+2. Set `BACKUP` to the backup file and `LISTEN` to the `--listen` address of the server (default `127.0.0.1:8325`).
 
    ```sh
    BACKUP=/path/to/backup.db
-   DB=/path/to/fleetinator.db
+   DB=~/.local/state/fleetinator/fleetinator.db
    LISTEN=127.0.0.1:8325
    ```
 

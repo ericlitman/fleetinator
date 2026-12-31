@@ -67,14 +67,17 @@ func TestTelemetryAuthAndStatus(t *testing.T) {
 	defer ts.Close()
 
 	body := `{"host":"linux-1","bootId":"boot-a","sampledAt":"2026-12-30T17:59:59Z","cpuUsedPercent":12.5,"memAvailRatio":0.75}`
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(body))
-	resp, err := ts.Client().Do(req)
-	if err != nil {
-		t.Fatalf("POST without auth: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	for host, authorization := range map[string]string{"linux-1": "", "unknown-host": "", "operator": "Bearer op-tok-1"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/"+host, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", authorization)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST to %s: %v", host, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("expected 401 for %s, got %d", host, resp.StatusCode)
+		}
 	}
 
 	for name, invalid := range map[string]string{
@@ -84,9 +87,9 @@ func TestTelemetryAuthAndStatus(t *testing.T) {
 		"other host":    `{"host":"linux-2","sampledAt":"2026-12-30T17:59:59Z"}`,
 		"no sampledAt":  `{"host":"linux-1"}`,
 	} {
-		req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(invalid))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(invalid))
 		req.Header.Set("Authorization", "Bearer secret-tok-1")
-		resp, err = ts.Client().Do(req)
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", name, err)
 		}
@@ -97,9 +100,9 @@ func TestTelemetryAuthAndStatus(t *testing.T) {
 	}
 
 	oversized := `{"host":"linux-1","bootId":"` + strings.Repeat("a", MaxTelemetryBodyBytes) + `"}`
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(oversized))
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(oversized))
 	req.Header.Set("Authorization", "Bearer secret-tok-1")
-	resp, err = ts.Client().Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("POST oversized: %v", err)
 	}

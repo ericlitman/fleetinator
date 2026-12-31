@@ -61,19 +61,19 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	}
 
 	stdout.Reset()
-	dbPath := filepath.Join(dir, "fleet.db")
+	t.Setenv("HOME", dir)
 	backupPath := filepath.Join(dir, "fleet.backup.db")
-	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath}, "v-test", &stdout, &stderr); err == nil {
+	if err := Run(ctx, []string{"backup", "--out", backupPath}, "v-test", &stdout, &stderr); err == nil {
 		t.Fatal("expected backup to reject nonexistent source db")
 	}
 
-	st, err := store.Open(ctx, dbPath)
+	st, err := store.Open(ctx, filepath.Join(dir, ".local", "state", "fleetinator", "fleetinator.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	_ = st.Close()
 
-	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath}, "v-test", &stdout, &stderr); err != nil {
+	if err := Run(ctx, []string{"backup", "--out", backupPath}, "v-test", &stdout, &stderr); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "backup ok:") {
@@ -82,6 +82,9 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 
 	for _, cmd := range [][]string{
 		{"service", "agent", "status"},
+		{"--server=https://user:topsecret@example.test"},
+		{"hosts", "--server=https://user:topsecret@example.test"},
+		{"hosts", "export", "--file", hostsPath, "--format", "https://user:topsecret@example.test"},
 		{"server"},
 		{"agent", "--server", "https://x11.example.test:8325"},
 		{"agent", "foo", "--server", "https://user:topsecret@example.test"},
@@ -90,8 +93,8 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 		{"agent", "---server=https://user:topsecret@example.test"},
 		{"status", "---server=https://user:topsecret@example.test"},
 		{"status", "--json=https://user:topsecret@example.test"},
-		{"backup", "--db", dbPath, "--out", filepath.Join(dir, "unused.db"), "extra"},
-		{"backup", "--db", dbPath, "--out", backupPath},
+		{"backup", "--out", filepath.Join(dir, "unused.db"), "extra"},
+		{"backup", "--out", backupPath},
 		{"hosts", "validate", "--file", hostsPath, "extra"},
 	} {
 		stdout.Reset()
@@ -129,7 +132,6 @@ func TestDefaultPathsRequireHome(t *testing.T) {
 	}
 	t.Chdir(dir)
 	t.Setenv("HOME", "")
-	t.Setenv("XDG_STATE_HOME", "")
 
 	var stdout, stderr bytes.Buffer
 	for _, cmd := range [][]string{
@@ -147,44 +149,11 @@ func TestDefaultPathsRequireHome(t *testing.T) {
 		t.Errorf("expected nothing created in the working directory, got %v err=%v", entries, err)
 	}
 
-	st, err := store.Open(ctx, "explicit.db")
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	_ = st.Close()
-	if err := Run(ctx, []string{"backup", "--db", "explicit.db", "--out", "backup.db"}, "v-test", &stdout, &stderr); err != nil {
-		t.Errorf("backup with explicit paths: %v", err)
-	}
 	hosts := `{"version":1,"controller":"c","controllerUrl":"https://c.example.test","hosts":[{"host":"h","environmentId":"e","weight":1,"os":"linux","singleCore":1,"multiCore":1,"totalCpuCores":1,"totalMemGb":1,"capacityUnits":1,"heavyRunSlots":1}]}`
 	if err := os.WriteFile("hosts.json", []byte(hosts), 0600); err != nil {
 		t.Fatalf("write hosts.json: %v", err)
 	}
 	if err := Run(ctx, []string{"hosts", "validate", "--file", "hosts.json"}, "v-test", &stdout, &stderr); err != nil {
 		t.Errorf("hosts validate with an explicit file: %v", err)
-	}
-}
-
-func TestDefaultDBPathResolvesSymlinkParentLikeTheKernel(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "real", "nested"), 0700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.Symlink(filepath.Join(dir, "real", "nested"), filepath.Join(dir, "link")); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	st, err := store.Open(ctx, filepath.Join(dir, "real", "fleetinator", "fleetinator.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	_ = st.Close()
-
-	t.Setenv("XDG_STATE_HOME", dir+"/link/..")
-	var stdout, stderr bytes.Buffer
-	if err := Run(ctx, []string{"backup", "--out", filepath.Join(dir, "backup.db")}, "v-test", &stdout, &stderr); err != nil {
-		t.Fatalf("backup of the default database: %v", err)
 	}
 }

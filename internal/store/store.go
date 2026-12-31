@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +17,7 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db *sql.DB
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -50,22 +50,6 @@ func requirePrivateDir(fd int, name string) error {
 	return nil
 }
 
-func requireTrustedAncestor(fd int, name string) error {
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return fmt.Errorf("stat directory %s: %w", name, err)
-	}
-	switch {
-	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
-		return fmt.Errorf("%s must be a directory", name)
-	case st.Uid != 0 && st.Uid != uint32(os.Geteuid()):
-		return fmt.Errorf("parent directory %s must be owned by root or the current user", name)
-	case st.Mode&0o022 != 0 && st.Mode&unix.S_ISVTX == 0:
-		return fmt.Errorf("parent directory %s must not be group- or world-writable without the sticky bit (got %04o)", name, st.Mode&0o7777)
-	}
-	return nil
-}
-
 func openPrivateDirAt(parentFD int, name string) (int, error) {
 	fd, err := unix.Openat(parentFD, name, openDirFlags, 0)
 	if err != nil {
@@ -76,38 +60,6 @@ func openPrivateDirAt(parentFD int, name string) (int, error) {
 		return -1, err
 	}
 	return fd, nil
-}
-
-func openPrivateDir(resolvedDir string) (int, error) {
-	if !filepath.IsAbs(resolvedDir) {
-		return -1, fmt.Errorf("directory %s must be an absolute path", resolvedDir)
-	}
-	curPath := "/"
-	curFD, err := unix.Open(curPath, openDirFlags, 0)
-	if err != nil {
-		return -1, fmt.Errorf("open directory %s: %w", curPath, err)
-	}
-	for _, part := range strings.Split(strings.TrimPrefix(resolvedDir, "/"), "/") {
-		if part == "" {
-			continue
-		}
-		if err := requireTrustedAncestor(curFD, curPath); err != nil {
-			_ = unix.Close(curFD)
-			return -1, err
-		}
-		curPath = filepath.Join(curPath, part)
-		nextFD, err := unix.Openat(curFD, part, openDirFlags, 0)
-		_ = unix.Close(curFD)
-		if err != nil {
-			return -1, fmt.Errorf("open directory %s: %w", curPath, err)
-		}
-		curFD = nextFD
-	}
-	if err := requirePrivateDir(curFD, resolvedDir); err != nil {
-		_ = unix.Close(curFD)
-		return -1, err
-	}
-	return curFD, nil
 }
 
 func resolvePrivatePath(path string, createParent bool) (resolved string, dirFD int, base string, err error) {
@@ -136,7 +88,7 @@ func resolvePrivatePath(path string, createParent bool) (resolved string, dirFD 
 	if err != nil {
 		return "", -1, "", err
 	}
-	dirFD, err = openPrivateDir(resolvedDir)
+	dirFD, err = openPrivateDirAt(unix.AT_FDCWD, resolvedDir)
 	if err != nil {
 		return "", -1, "", err
 	}
@@ -201,10 +153,10 @@ func checkExistingAt(dirFD int, base string, makePrivate bool) error {
 		if err != nil {
 			return err
 		}
-		if makePrivate {
-			err = f.Chmod(0600)
-		} else if suffix == "" && st.Size == 0 {
+		if suffix == "" && st.Size == 0 {
 			err = fmt.Errorf("%s is empty", base)
+		} else if makePrivate {
+			err = f.Chmod(0600)
 		}
 		if err := errors.Join(err, f.Close()); err != nil {
 			return err
@@ -251,11 +203,7 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
 		}
 	}
-	return &Store{db: db, path: resolved}, nil
-}
-
-func (s *Store) Path() string {
-	return s.path
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error {
@@ -314,49 +262,50 @@ func (s *Store) stageBackup(ctx context.Context, tmpDirFD int, path string) erro
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", path); err != nil {
 		return fmt.Errorf("vacuum into backup: %w", err)
 	}
-	f, staged, err := openOwnedAt(tmpDirFD, stagedName)
+	f, _, err := openOwnedAt(tmpDirFD, stagedName)
 	if err != nil {
 		return fmt.Errorf("open staged backup: %w", err)
 	}
-	if err := errors.Join(f.Chmod(0600), f.Sync(), f.Close()); err != nil {
-		return fmt.Errorf("sync staged backup: %w", err)
+	syncErr := errors.Join(f.Chmod(0600), f.Sync())
+	raw, readErr := io.ReadAll(f)
+	if err := errors.Join(syncErr, readErr, f.Close()); err != nil {
+		return fmt.Errorf("sync and read staged backup: %w", err)
 	}
-	if err := VerifyBackup(ctx, path); err != nil {
+	if err := verifyBackupBytes(ctx, raw); err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
-	}
-	var verified unix.Stat_t
-	if err := unix.Fstatat(tmpDirFD, stagedName, &verified, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return fmt.Errorf("stat verified backup: %w", err)
-	}
-	if verified.Dev != staged.Dev || verified.Ino != staged.Ino {
-		return errors.New("staged backup was replaced during verification")
 	}
 	return nil
 }
 
-func VerifyBackup(ctx context.Context, backupPath string) error {
-	info, err := os.Stat(backupPath)
-	if err != nil {
-		return fmt.Errorf("stat backup: %w", err)
-	}
-	if info.Size() == 0 {
+func verifyBackupBytes(ctx context.Context, raw []byte) error {
+	if len(raw) == 0 {
 		return errors.New("backup is empty")
 	}
-	db, err := sql.Open("sqlite", sqliteURI(backupPath, "ro"))
+	db, err := sql.Open("sqlite", "file::memory:")
 	if err != nil {
-		return fmt.Errorf("open backup: %w", err)
+		return fmt.Errorf("open in-memory database: %w", err)
 	}
 	defer func() { _ = db.Close() }()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("connect to in-memory database: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.Raw(func(driverConn any) error {
+		return driverConn.(interface{ Deserialize([]byte) error }).Deserialize(raw)
+	}); err != nil {
+		return fmt.Errorf("load backup: %w", err)
+	}
 
 	var integrity string
-	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
 		return fmt.Errorf("integrity_check: %w", err)
 	}
 	if integrity != "ok" {
 		return fmt.Errorf("integrity_check failed: %s", integrity)
 	}
 
-	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check;")
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}
