@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -300,46 +299,38 @@ func (s *Store) stageBackup(ctx context.Context, tmpDirFD int, path string) erro
 	if err != nil {
 		return fmt.Errorf("open staged backup: %w", err)
 	}
-	syncErr := errors.Join(f.Chmod(0600), f.Sync())
-	raw, readErr := io.ReadAll(f)
-	if err := errors.Join(syncErr, readErr, f.Close()); err != nil {
-		return fmt.Errorf("sync and read staged backup: %w", err)
+	if err := errors.Join(f.Chmod(0600), f.Sync(), f.Close()); err != nil {
+		return fmt.Errorf("sync staged backup: %w", err)
 	}
-	if err := verifyBackupBytes(ctx, raw); err != nil {
+	if err := verifyBackup(ctx, path); err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
 	return nil
 }
 
-func verifyBackupBytes(ctx context.Context, raw []byte) error {
-	if len(raw) == 0 {
+func verifyBackup(ctx context.Context, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
 		return errors.New("backup is empty")
 	}
-	db, err := sql.Open("sqlite", "file::memory:")
+	db, err := sql.Open("sqlite", sqliteURI(path, "ro", readOnlyParams+"&immutable=1"))
 	if err != nil {
-		return fmt.Errorf("open in-memory database: %w", err)
+		return fmt.Errorf("open backup: %w", err)
 	}
 	defer func() { _ = db.Close() }()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("connect to in-memory database: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.Raw(func(driverConn any) error {
-		return driverConn.(interface{ Deserialize([]byte) error }).Deserialize(raw)
-	}); err != nil {
-		return fmt.Errorf("load backup: %w", err)
-	}
 
 	var integrity string
-	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
 		return fmt.Errorf("integrity_check: %w", err)
 	}
 	if integrity != "ok" {
 		return fmt.Errorf("integrity_check failed: %s", integrity)
 	}
 
-	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check;")
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}

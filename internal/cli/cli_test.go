@@ -3,14 +3,17 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/ericlitman/fleetinator/internal/store"
@@ -176,8 +179,8 @@ func TestOperatorTablesRenderServerData(t *testing.T) {
 	responses := map[string]string{
 		"/v1/status": `{"hosts":[{"config":{"host":"linux-1","os":"linux","heavyRunSlots":4},"freshness":"fresh",
 			"telemetry":{"heavySlots":[1,2]},"pressure":{"level":"\u001b]52;c;aGk=\u0007normal"},"shhwitch":{"state":"up\u009b31m\r\n\tdown"}}]}`,
-		"/v1/pick":      `{"outcome":"queued","candidates":[{"host":"linux-1","status":"unavailable","reason":"simlock error: \u001b[31mred\u007f"}]}`,
-		"/v1/decisions": `{"decisions":[{"workloadKind":"ci\u001b[2J","outcome":"queued","reason":"linux-1: \u001b[31mred"}]}`,
+		"/v1/pick":      `{"outcome":"queued","candidates":[{"host":"linux-1","status":"unavailable","reason":"simlock error: \u001b[31mred\u007f\u202e"}]}`,
+		"/v1/decisions": `{"decisions":[{"workloadKind":"ci\u001b[2J","outcome":"queued","reason":"linux-1: \u001b[31mred\u202e\u2028"}]}`,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(responses[r.URL.Path]))
@@ -193,21 +196,72 @@ func TestOperatorTablesRenderServerData(t *testing.T) {
 		want  []string
 	}{
 		{[]string{"status"}, 2, []string{"0+2/4", " ]52;c;aGk= normal", "up 31m   down"}},
-		{[]string{"pick", "--workload", "ci"}, 4, []string{"simlock error:  [31mred "}},
-		{[]string{"decisions"}, 2, []string{"ci [2J", "linux-1:  [31mred"}},
+		{[]string{"pick", "--workload", "ci"}, 4, []string{"simlock error:  [31mred  "}},
+		{[]string{"decisions"}, 2, []string{"ci [2J", "linux-1:  [31mred  \n"}},
 	} {
 		var stdout, stderr bytes.Buffer
 		if err := Run(context.Background(), append(tc.args, "--server", srv.URL, "--token-file", tokenFile), "v-test", &stdout, &stderr); err != nil {
 			t.Fatalf("%v: %v", tc.args, err)
 		}
 		out := stdout.String()
-		if strings.ContainsFunc(strings.ReplaceAll(out, "\n", ""), unicode.IsControl) || strings.Count(out, "\n") != tc.lines {
-			t.Errorf("%v: expected %d lines without control characters, got %q", tc.args, tc.lines, out)
+		if strings.ContainsFunc(strings.ReplaceAll(out, "\n", ""), func(r rune) bool { return !unicode.IsPrint(r) }) || strings.Count(out, "\n") != tc.lines {
+			t.Errorf("%v: expected %d lines of printable text, got %q", tc.args, tc.lines, out)
 		}
 		for _, want := range tc.want {
 			if !strings.Contains(out, want) {
 				t.Errorf("%v: expected %q in %q", tc.args, want, out)
 			}
 		}
+	}
+}
+
+func TestDecisionsStreamAsTheyArrive(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args  []string
+		first string
+		rest  string
+		fails bool
+	}{
+		"table":           {nil, "one", `,{"reason":"two"}]}`, false},
+		"json":            {[]string{"--json"}, "one", `,{"reason":"two"}]}`, false},
+		"truncated table": {nil, "one", `,{"reason":"two"}`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"decisions":[{"reason":"one"}`+"\n")
+				_ = http.NewResponseController(w).Flush()
+				select {
+				case <-seen:
+				case <-r.Context().Done():
+				}
+				_, _ = io.WriteString(w, tc.rest)
+			}))
+			defer srv.Close()
+			tokenFile := filepath.Join(t.TempDir(), "operator.token")
+			if err := os.WriteFile(tokenFile, []byte("operator-token"), 0600); err != nil {
+				t.Fatalf("write token: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, stdout := io.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				err := Run(ctx, append([]string{"decisions", "--server", srv.URL, "--token-file", tokenFile}, tc.args...), "v-test", stdout, io.Discard)
+				_ = stdout.Close()
+				done <- err
+			}()
+			var got strings.Builder
+			lines := bufio.NewScanner(out)
+			for lines.Scan() {
+				got.WriteString(lines.Text())
+				if strings.Contains(lines.Text(), tc.first) {
+					close(seen)
+				}
+			}
+			if err := <-done; (err != nil) != tc.fails || !strings.Contains(got.String(), "two") {
+				t.Errorf("got %q err=%v, want both decisions and failure=%v", got.String(), err, tc.fails)
+			}
+		})
 	}
 }

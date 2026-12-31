@@ -136,7 +136,7 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	}
 	requireMode(t, dbPath+"-shm", 0600)
 
-	backupDir := filepath.Join(dir, "backups")
+	backupDir := filepath.Join(dir, "backups?a#b%41")
 	if err := os.Mkdir(backupDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -202,7 +202,8 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	}
 	corrupted := slices.Clone(raw)
 	corrupted[len(raw)/2] = 0xff
-	for name, tc := range map[string]struct {
+	verifyDir := t.TempDir()
+	cases := map[string]struct {
 		raw []byte
 		ok  bool
 	}{
@@ -211,11 +212,18 @@ func TestBackupRestoresExactRows(t *testing.T) {
 		"truncated":             {raw[:len(raw)/2], false},
 		"corrupted":             {corrupted, false},
 		"foreign key violation": {violating, false},
-	} {
-		err := verifyBackupBytes(ctx, tc.raw)
-		if (err == nil) != tc.ok {
-			t.Errorf("verifyBackupBytes %s: expected ok=%v, got %v", name, tc.ok, err)
+	}
+	for name, tc := range cases {
+		path := filepath.Join(verifyDir, name)
+		if err := os.WriteFile(path, tc.raw, 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
 		}
+		if err := verifyBackup(ctx, path); (err == nil) != tc.ok {
+			t.Errorf("verifyBackup %s: expected ok=%v, got %v", name, tc.ok, err)
+		}
+	}
+	if entries, err := os.ReadDir(verifyDir); err != nil || len(entries) != len(cases) {
+		t.Errorf("expected verification to create no sidecars, got %v err=%v", entries, err)
 	}
 }
 

@@ -20,6 +20,8 @@ type Collector struct {
 	hasPrevCPU  bool
 }
 
+const ciVolume = "/Volumes/CI"
+
 type cpuSample struct {
 	busy   uint64
 	idle   uint64
@@ -28,13 +30,17 @@ type cpuSample struct {
 
 func (c *Collector) Collect(ctx context.Context) HostReport {
 	home, _ := os.UserHomeDir()
+	volumes := []string{home}
+	if isMountpoint(ciVolume) {
+		volumes = append(volumes, ciVolume)
+	}
 	rep := HostReport{
 		Host:      c.Host,
 		OS:        runtime.GOOS,
 		Arch:      runtime.GOARCH,
 		SampledAt: time.Now().UTC(),
 		CPUCores:  runtime.NumCPU(),
-		Disks:     collectDisks(home, "/Volumes/CI"),
+		Disks:     collectDisks(volumes),
 	}
 	c.collectOS(ctx, &rep)
 	holders, err := ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
@@ -48,7 +54,12 @@ func (c *Collector) Collect(ctx context.Context) HostReport {
 	return rep
 }
 
-func collectDisks(paths ...string) []DiskVolume {
+func isMountpoint(path string) bool {
+	var st, parent unix.Stat_t
+	return unix.Stat(path, &st) == nil && unix.Stat(filepath.Dir(path), &parent) == nil && st.Dev != parent.Dev
+}
+
+func collectDisks(paths []string) []DiskVolume {
 	var vols []DiskVolume
 	for _, p := range paths {
 		var st unix.Statfs_t

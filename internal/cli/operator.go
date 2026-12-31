@@ -50,6 +50,19 @@ func (c operatorClient) post(ctx context.Context, body any, segments ...string) 
 }
 
 func (c operatorClient) do(ctx context.Context, method string, query url.Values, payload []byte, segments ...string) ([]byte, error) {
+	body, err := c.open(ctx, 5*time.Second, method, query, payload, segments...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = body.Close() }()
+	return io.ReadAll(body)
+}
+
+func (c operatorClient) stream(ctx context.Context, query url.Values, segments ...string) (io.ReadCloser, error) {
+	return c.open(ctx, 0, http.MethodGet, query, nil, segments...)
+}
+
+func (c operatorClient) open(ctx context.Context, timeout time.Duration, method string, query url.Values, payload []byte, segments ...string) (io.ReadCloser, error) {
 	if *c.tokenFile == "" {
 		return nil, errors.New("--token-file <path> is required")
 	}
@@ -70,27 +83,27 @@ func (c operatorClient) do(ctx context.Context, method string, query url.Values,
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	client := &http.Client{
-		Timeout:       5 * time.Second,
+		Timeout:       timeout,
 		CheckRedirect: auth.DisallowRedirects,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New(auth.SanitizeError(err))
 	}
+	if resp.StatusCode == http.StatusOK {
+		return resp.Body, nil
+	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return body, nil
+	return nil, fmt.Errorf("server returned %d: %s", resp.StatusCode, sanitizeCell(strings.TrimSpace(string(body))))
 }
 
 func sanitizeCell(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if !unicode.IsPrint(r) {
 			return ' '
 		}
 		return r
@@ -166,7 +179,7 @@ func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := json.Unmarshal(body, &res); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "worker %s is %s; %s slot %d on %s is free\n", id, res.WorkerState, res.SlotKind, res.SlotIndex, res.Host)
+	_, err = fmt.Fprintln(stdout, sanitizeCell(fmt.Sprintf("worker %s is %s; %s slot %d on %s is free", id, res.WorkerState, res.SlotKind, res.SlotIndex, res.Host)))
 	return err
 }
 
@@ -227,23 +240,51 @@ func runDecisions(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if flagVisited(fs, "limit") {
 		query.Set("limit", strconv.Itoa(*limit))
 	}
-	body, err := client.get(ctx, query, "decisions")
+	body, err := client.stream(ctx, query, "decisions")
 	if err != nil {
 		return err
 	}
+	defer func() { _ = body.Close() }()
 	if *asJSON {
-		_, err = stdout.Write(body)
+		_, err = io.Copy(stdout, body)
 		return err
 	}
-	var resp server.DecisionsResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	return writeDecisions(stdout, body)
+}
+
+const decisionRow = "%-20s  %-20s  %-25s  %-16s  %8s  %8s  %-30s  %s\n"
+
+func writeDecisions(w io.Writer, body io.Reader) error {
+	if _, err := fmt.Fprintf(w, decisionRow, "TIME", "WORKLOAD", "OUTCOME", "HOST", "PRIORITY", "SCORE", "RESERVATION", "REASON"); err != nil {
 		return err
 	}
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	writeRow(tw, "TIME", "WORKLOAD", "OUTCOME", "HOST", "PRIORITY", "SCORE", "RESERVATION", "REASON")
-	for _, d := range resp.Decisions {
-		writeRow(tw, d.CreatedAt.Format(time.RFC3339), d.WorkloadKind, d.Outcome, cmp.Or(d.SelectedHost, "-"),
-			fmt.Sprintf("%.2f", d.EffectivePriority), fmt.Sprintf("%.2f", d.Score), d.ReservationID, cmp.Or(d.Reason, "-"))
+	dec := json.NewDecoder(body)
+	if err := expectTokens(dec, json.Delim('{'), "decisions", json.Delim('[')); err != nil {
+		return err
 	}
-	return tw.Flush()
+	for dec.More() {
+		var d store.DecisionRecord
+		if err := dec.Decode(&d); err != nil {
+			return fmt.Errorf("read decisions: %w", err)
+		}
+		if _, err := fmt.Fprintf(w, decisionRow, d.CreatedAt.Format(time.RFC3339), sanitizeCell(d.WorkloadKind), sanitizeCell(string(d.Outcome)),
+			sanitizeCell(cmp.Or(d.SelectedHost, "-")), fmt.Sprintf("%.2f", d.EffectivePriority), fmt.Sprintf("%.2f", d.Score),
+			sanitizeCell(d.ReservationID), sanitizeCell(cmp.Or(d.Reason, "-"))); err != nil {
+			return err
+		}
+	}
+	return expectTokens(dec, json.Delim(']'), json.Delim('}'))
+}
+
+func expectTokens(dec *json.Decoder, want ...json.Token) error {
+	for _, w := range want {
+		got, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("read decisions: %w", err)
+		}
+		if got != w {
+			return fmt.Errorf("read decisions: expected %v, got %v", w, got)
+		}
+	}
+	return nil
 }

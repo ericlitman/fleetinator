@@ -139,8 +139,11 @@ func TestPlanOrderingAndHolds(t *testing.T) {
 			})},
 		"a retained request queues behind a hold": {8, []Request{request("big", 1, 0, 12, ""), needs("retained", 5, scorer.ResourceVector{CPUCores: 4, RetainedHost: "linux-1"})},
 			map[string]scorer.Outcome{"big": scorer.OutcomeQueued, "retained": scorer.OutcomeQueued}, []string{"big", "retained"}, nil},
+		"a grant in the same pass makes its host holdable": {0, []Request{needs("first", 1, scorer.ResourceVector{MemGB: 8}), needs("big", 2, scorer.ResourceVector{MemGB: 60}), needs("small", 3, scorer.ResourceVector{MemGB: 1})},
+			map[string]scorer.Outcome{"first": scorer.OutcomePlaced, "big": scorer.OutcomeQueued, "small": scorer.OutcomeQueued}, []string{"first", "big", "small"},
+			busyHost(func(*scorer.Host) {})},
 		"memory above the reported total holds nothing": {0, []Request{needs("huge", 1, scorer.ResourceVector{MemGB: 64}), needs("small", 5, scorer.ResourceVector{MemGB: 1})},
-			map[string]scorer.Outcome{"huge": scorer.OutcomeRejected, "small": scorer.OutcomePlaced}, []string{"huge", "small"},
+			map[string]scorer.Outcome{"huge": scorer.OutcomeQueued, "small": scorer.OutcomePlaced}, []string{"huge", "small"},
 			busyHost(func(h *scorer.Host) { h.Report.MemTotalGB, h.Report.MemAvailGB = ptr(62.7), ptr(60.0) })},
 	} {
 		t.Run(name, func(t *testing.T) {

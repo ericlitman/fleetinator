@@ -63,17 +63,19 @@ type Allocation struct {
 	NeedsSimulator bool
 	Unknown        bool
 	GrantedAt      time.Time
-	// PendingSample marks an allocation granted after the host's report was sampled, so the report does not show its use.
+	// PendingSample marks an allocation granted no earlier than the server received the host's report, so the report does not show its use.
 	PendingSample bool
 }
 
 type Host struct {
-	Config      registry.HostConfig
-	Freshness   telemetry.Freshness
-	Report      *telemetry.HostReport
-	Drained     bool
-	Held        bool
-	Allocations []Allocation
+	Config         registry.HostConfig
+	Freshness      telemetry.Freshness
+	InStartupGrace bool
+	Report         *telemetry.HostReport
+	ReceivedAt     time.Time
+	Drained        bool
+	Held           bool
+	Allocations    []Allocation
 }
 
 type Outcome string
@@ -139,7 +141,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 		maxMulti = max(maxMulti, h.Config.MultiCore)
 	}
 	d := Decision{Candidates: make([]Candidate, 0, len(hosts))}
-	impossible := 0
+	impossible, awaitingFirstReport := 0, false
 	for _, h := range hosts {
 		c := evaluate(req, h)
 		switch c.Status {
@@ -148,6 +150,8 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 			c.Score = float64(h.Config.Weight) * benchmark(h.Config, maxSingle, maxMulti) * c.Headroom
 		case StatusImpossible:
 			impossible++
+		case StatusUnavailable:
+			awaitingFirstReport = awaitingFirstReport || h.InStartupGrace && h.Freshness == telemetry.FreshnessMissing
 		}
 		d.Candidates = append(d.Candidates, c)
 	}
@@ -164,7 +168,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 	case len(d.Candidates) > 0 && d.Candidates[0].Status == StatusEligible:
 		best := d.Candidates[0]
 		d.Outcome, d.Host, d.SlotIndex, d.Score = OutcomePlaced, best.Host, best.SlotIndex, best.Score
-	case req.RetainedHost != "" && d.Candidates[0].Status == StatusHeld:
+	case awaitingFirstReport, req.RetainedHost != "" && d.Candidates[0].Status == StatusHeld:
 		d.Outcome, d.Reason = OutcomeQueued, reasons(d.Candidates)
 	case req.RetainedHost != "":
 		d.Outcome, d.Reason = OutcomeRetainedHostUnreachable, reasons(d.Candidates)
@@ -262,8 +266,6 @@ func impossibleReason(req ResourceVector, h Host) string {
 		return fmt.Sprintf("request needs %g cores, host has %d", req.CPUCores, cfg.TotalCPUCores)
 	case req.MemGB > float64(cfg.TotalMemGB):
 		return fmt.Sprintf("request needs %g GB memory, host has %d", req.MemGB, cfg.TotalMemGB)
-	case h.Report != nil && h.Report.MemTotalGB != nil && req.MemGB >= *h.Report.MemTotalGB:
-		return fmt.Sprintf("request needs %g GB memory, host reports %.1f in total", req.MemGB, *h.Report.MemTotalGB)
 	}
 	return ""
 }
@@ -308,14 +310,18 @@ func unhealthyReason(req ResourceVector, h Host) string {
 		case rep.Simlock == nil:
 			return "simlock telemetry missing"
 		}
-		pending := 0
+		leased, pending := 0, 0
 		for _, a := range h.Allocations {
-			if a.PendingSample && a.NeedsSimulator {
+			if !a.NeedsSimulator {
+				continue
+			}
+			leased++
+			if a.PendingSample {
 				pending++
 			}
 		}
-		if rep.Simlock.Running+rep.Simlock.Reserved+pending >= rep.Simlock.MaxRunning {
-			return fmt.Sprintf("simulators full (%d running + %d reserved + %d newly granted of %d)", rep.Simlock.Running, rep.Simlock.Reserved, pending, rep.Simlock.MaxRunning)
+		if max(leased, rep.Simlock.Running+rep.Simlock.Reserved+pending) >= rep.Simlock.MaxRunning {
+			return fmt.Sprintf("simulators full (%d leased; %d running + %d reserved + %d newly granted of %d)", leased, rep.Simlock.Running, rep.Simlock.Reserved, pending, rep.Simlock.MaxRunning)
 		}
 	}
 	return diskReason(req, h)
@@ -342,13 +348,11 @@ func diskReason(req ResourceVector, h Host) string {
 
 func fullReason(req ResourceVector, h Host) string {
 	total := float64(h.Config.TotalCPUCores)
-	reserved, pending := reservedMem(h)
-	freeMem := min(float64(h.Config.TotalMemGB)-reserved, *h.Report.MemAvailGB-pending)
 	switch used := effectiveCPU(h); {
 	case used+req.CPUCores > total:
 		return fmt.Sprintf("cpu full (%.1f of %.0f cores used, request needs %g)", used, total, req.CPUCores)
-	case req.MemGB > freeMem:
-		return fmt.Sprintf("memory full (%.1f GB free, request needs %g)", freeMem, req.MemGB)
+	case req.MemGB > freeMem(h):
+		return fmt.Sprintf("memory full (%.1f GB free, request needs %g)", freeMem(h), req.MemGB)
 	case req.RetainedHost == "" && len(h.Allocations) >= h.Config.CapacityUnits:
 		return fmt.Sprintf("all %d capacity units taken", h.Config.CapacityUnits)
 	}
@@ -363,13 +367,7 @@ func freeSlot(req ResourceVector, h Host) (int, string) {
 		if h.Report.HeavySlotError != "" {
 			return 0, "heavy-run-turn probe error: " + h.Report.HeavySlotError
 		}
-		var workerless []Allocation
-		for _, a := range h.Allocations {
-			if a.SlotKind == "" {
-				workerless = append(workerless, a)
-			}
-		}
-		if held, others := HeavyHolders(h.Report, workerless); max(held, len(workerless))+others >= h.Config.HeavyRunSlots {
+		if heavySlotsInUse(h) >= h.Config.HeavyRunSlots {
 			return 0, fmt.Sprintf("all %d heavy-run-turn slots held", h.Config.HeavyRunSlots)
 		}
 		return 0, ""
@@ -388,6 +386,38 @@ func freeSlot(req ResourceVector, h Host) (int, string) {
 		index++
 	}
 	return index, ""
+}
+
+func heavySlotsInUse(h Host) int {
+	unmatched := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return a.SlotKind != "" })
+	slices.SortStableFunc(unmatched, func(a, b Allocation) int { return cmp.Compare(len(b.WorktreePath), len(a.WorktreePath)) })
+
+	slots := make(map[int]bool)
+	var unidentified []telemetry.SlotHolder
+	for _, holder := range h.Report.HeavySlotHolders {
+		if slots[holder.Slot] {
+			continue
+		}
+		slots[holder.Slot] = true
+		hasLease := func(a Allocation) bool { return holder.LeaseID != "" && holder.LeaseID == a.LeaseID }
+		switch {
+		case holder.Malformed:
+		case slices.ContainsFunc(h.Allocations, hasLease):
+			unmatched = slices.DeleteFunc(unmatched, hasLease)
+		default:
+			unidentified = append(unidentified, holder)
+		}
+	}
+	for _, slot := range h.Report.HeavySlots {
+		slots[slot] = true
+	}
+	for _, holder := range unidentified {
+		i := slices.IndexFunc(unmatched, func(a Allocation) bool { return isWithin(holder.CWD, a.WorktreePath) })
+		if i >= 0 {
+			unmatched = slices.Delete(unmatched, i, i+1)
+		}
+	}
+	return len(slots) + len(unmatched)
 }
 
 // HeavyHolders counts the distinct heavy-run-turn slots held on a host, split by whether an allocation accounts for the holder.
@@ -445,23 +475,22 @@ func effectiveCPU(h Host) float64 {
 	return leasedCPU + max(externalCPU, unleasedCPU)
 }
 
-func reservedMem(h Host) (reserved, pending float64) {
+func freeMem(h Host) float64 {
+	reserved, pending := 0.0, 0.0
 	for _, a := range h.Allocations {
 		reserved += a.MemGB
 		if a.PendingSample {
 			pending += a.MemGB
 		}
 	}
-	return reserved, pending
+	return min(float64(h.Config.TotalMemGB)-reserved, *h.Report.MemAvailGB-pending)
 }
 
 func headroom(h Host) float64 {
 	cpu, mem, units := float64(h.Config.TotalCPUCores), float64(h.Config.TotalMemGB), float64(h.Config.CapacityUnits)
-	reserved, _ := reservedMem(h)
 	return max(0, min(
 		(cpu-effectiveCPU(h))/cpu,
-		(mem-reserved)/mem,
-		*h.Report.MemAvailRatio,
+		freeMem(h)/mem,
 		(units-float64(len(h.Allocations)))/units,
 	))
 }

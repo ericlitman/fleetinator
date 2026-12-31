@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,7 +122,7 @@ func (f *fixture) reserve(key, extra string) store.Reservation {
 func (f *fixture) reconcileAfter(d time.Duration) {
 	f.t.Helper()
 	f.now = f.now.Add(d)
-	if err := f.srv.Reconcile(context.Background()); err != nil {
+	if err := f.srv.Reconcile(context.Background(), f.srv.config().reg); err != nil {
 		f.t.Fatalf("Reconcile: %v", err)
 	}
 }
@@ -283,10 +284,148 @@ func TestGrantsBeforeTheNextReportConsumeItsCapacity(t *testing.T) {
 			f.expect(first.ID, store.StateActive, "")
 			f.expect(second.ID, store.StatePending, "")
 
-			f.sample(tc.after+disks, time.Second)
+			f.now = f.now.Add(time.Second)
+			f.sample(tc.after+disks, 0)
 			f.reconcileAfter(0)
 			f.expect(second.ID, store.StateActive, "")
 		})
+	}
+}
+
+func TestGrantsStayPendingWhateverTheAgentClockAndLockWait(t *testing.T) {
+	const halfBusy = `"cpuUsedPercent":50,"memAvailRatio":1,"memAvailGb":32,"disks":[{"path":"/","freeGb":100}]`
+	t.Run("agent clock ahead", func(t *testing.T) {
+		f := newFixture(t)
+		f.sample(halfBusy, time.Hour)
+		f.now = f.now.Add(time.Second)
+		f.expect(f.reserve("first", `,"cpuCores":6`).ID, store.StateActive, "")
+		f.expect(f.reserve("second", `,"cpuCores":6`).ID, store.StatePending, "")
+	})
+	t.Run("report received while the request waits for the write lock", func(t *testing.T) {
+		f := newFixture(t)
+		f.sample(halfBusy, 0)
+		rec, _ := f.srv.cache.Get("linux-1")
+		reg := f.srv.config().reg
+		fleetAfterReport := func() []scorer.Host {
+			f.now = f.now.Add(time.Second)
+			f.srv.cache.Put(rec.Report)
+			return f.srv.fleetWith(reg)()
+		}
+		req, err := store.ReservationRequest{IdempotencyKey: "first", BasePriority: 4, ResourceVector: scorer.ResourceVector{WorkloadKind: "test", CPUCores: 6}}.Normalize()
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		first, _, err := f.st.Reserve(context.Background(), req, f.srv.cfg.Now, fleetAfterReport, 1)
+		if err != nil {
+			t.Fatalf("Reserve: %v", err)
+		}
+		f.expect(first.ID, store.StateActive, "")
+		f.expect(f.reserve("second", `,"cpuCores":6`).ID, store.StatePending, "")
+	})
+}
+
+func TestSimulatorGrantsKeepTheirCapacityAcrossReports(t *testing.T) {
+	f := newFixture(t)
+	f.write("hosts.json", `{"version":1,"hosts":[{"host":"linux-1","alwaysOn":true,"weight":100,"os":"darwin","singleCore":1,"multiCore":1,
+		"totalCpuCores":16,"totalMemGb":64,"capacityUnits":4,"heavyRunSlots":3}]}`)
+	if err := f.srv.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	var first store.Reservation
+	for i, want := range []store.State{store.StateActive, store.StateActive, store.StatePending} {
+		f.now = f.now.Add(5 * time.Second)
+		f.sample(idleSample+`,"simlock":{"maxRunning":2}`, 0)
+		f.now = f.now.Add(time.Second)
+		res := f.reserve(fmt.Sprintf("sim-%d", i), `,"needsSimulator":true`)
+		f.expect(res.ID, want, "")
+		if i == 0 {
+			first = res
+		}
+		if want == store.StatePending {
+			f.call("op", http.MethodPost, "/v1/assignments/"+first.AssignmentID+"/release", "", http.StatusOK, nil)
+			f.expect(res.ID, store.StateActive, "")
+		}
+	}
+}
+
+func TestStartupGraceQueuesUntilTheFirstReport(t *testing.T) {
+	f := newFixture(t)
+	const cloud = `,"overflow":"cloud"`
+	const retained = `,"retainedHost":"linux-1"`
+	early := []store.Reservation{f.reserve("cloud", cloud), f.reserve("retained", retained)}
+	f.reconcileAfter(StartupGraceWindow - time.Nanosecond)
+	for _, res := range early {
+		f.expect(res.ID, store.StatePending, "")
+	}
+	f.reconcileAfter(time.Nanosecond)
+	f.expect(early[0].ID, store.StateOverflowed, "")
+	f.expect(early[1].ID, store.StateFailed, "")
+
+	f.restart()
+	waiting := f.reserve("retained-2", retained)
+	f.expect(waiting.ID, store.StatePending, "")
+	f.report("boot-1")
+	f.reconcileAfter(5 * time.Second)
+	f.expect(waiting.ID, store.StateActive, "")
+}
+
+func TestOperatorHandlersUseTheAuthenticatedConfig(t *testing.T) {
+	for name, tc := range map[string]struct {
+		handler func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig)
+		body    string
+		want    string
+	}{
+		"status": {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handleStatus }, "", `"host":"linux-1"`},
+		"drain":  {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handleDrain }, "", `"drained":true`},
+		"pick":   {func(s *Server) func(http.ResponseWriter, *http.Request, liveConfig) { return s.handlePick }, `{"workloadKind":"probe"}`, `"host":"linux-1"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.report("boot-1")
+			f.write("hosts.json", `{"version":1,"hosts":[{"host":"linux-2","weight":0,"os":"linux"}]}`)
+			reloadThenHandle := f.srv.operator(func(w http.ResponseWriter, r *http.Request, cfg liveConfig) {
+				if err := f.srv.Reload(); err != nil {
+					t.Errorf("Reload: %v", err)
+				}
+				tc.handler(f.srv)(w, r, cfg)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(tc.body))
+			req.SetPathValue("host", "linux-1")
+			req.Header.Set("Authorization", "Bearer op")
+			rec := httptest.NewRecorder()
+			reloadThenHandle(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Errorf("got %d %s, want 200 with %s", rec.Code, rec.Body, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecisionsOutliveTheServerWriteTimeout(t *testing.T) {
+	const writeTimeout = 50 * time.Millisecond
+	f := newFixture(t)
+	f.report("boot-1")
+	f.reserve("job", "")
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(2 * writeTimeout)
+		f.srv.Handler().ServeHTTP(w, r)
+	}))
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	defer srv.Close()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/v1/decisions", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer op")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET decisions: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var got DecisionsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || len(got.Decisions) != 1 {
+		t.Fatalf("got %+v err=%v, want one decision", got, err)
 	}
 }
 

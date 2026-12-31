@@ -42,11 +42,14 @@ func NewCache(now func() time.Time) *Cache {
 	}
 }
 
-// Put caches the report unless the host's cached report was sampled later.
+// Put caches the report unless a fresh cached report from another boot was sampled later.
 func (c *Cache) Put(report HostReport) (accepted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if report.SampledAt.Before(c.reports[report.Host].report.SampledAt) {
+	if cached, ok := c.reports[report.Host]; ok &&
+		report.BootID != cached.report.BootID &&
+		report.SampledAt.Before(cached.report.SampledAt) &&
+		c.now().Sub(cached.receivedAt) <= StaleAfter {
 		return false
 	}
 	c.reports[report.Host] = cachedEntry{

@@ -33,6 +33,37 @@ func TestCacheFreshnessTransitions(t *testing.T) {
 	}
 }
 
+func TestPutRefusesOnlyDelayedReportsFromAnotherBoot(t *testing.T) {
+	start := time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		bootID   string
+		sampled  time.Duration
+		received time.Duration
+		accepted bool
+	}{
+		"same boot after a backward clock step":              {"new", -time.Hour, 5 * time.Second, true},
+		"delayed report from the old boot":                   {"old", -time.Second, StaleAfter, false},
+		"later boot":                                         {"newer", time.Second, 5 * time.Second, true},
+		"later boot with a backward clock once stale":        {"newer", -time.Hour, StaleAfter + 1, true},
+		"later boot with a backward clock while still fresh": {"newer", -time.Hour, 5 * time.Second, false},
+	} {
+		now := start
+		cache := NewCache(func() time.Time { return now })
+		cache.Put(HostReport{Host: "linux-1", BootID: "new", SampledAt: start})
+		now = start.Add(tc.received)
+		accepted := cache.Put(HostReport{Host: "linux-1", BootID: tc.bootID, SampledAt: start.Add(tc.sampled)})
+		wantBoot, wantReceived := "new", start
+		if tc.accepted {
+			wantBoot, wantReceived = tc.bootID, now
+		}
+		rec, _ := cache.Get("linux-1")
+		if accepted != tc.accepted || rec.Report.BootID != wantBoot || !rec.ReceivedAt.Equal(wantReceived) {
+			t.Errorf("%s: accepted=%v boot=%s received=%v, want accepted=%v boot=%s received=%v",
+				name, accepted, rec.Report.BootID, rec.ReceivedAt, tc.accepted, wantBoot, wantReceived)
+		}
+	}
+}
+
 func TestPollShhwitchAccepts503DegradedPayload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)

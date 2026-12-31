@@ -61,7 +61,7 @@ func tryReserve(st *Store, req ReservationRequest) (Reservation, bool, error) {
 	if err != nil {
 		return Reservation{}, false, err
 	}
-	return st.Reserve(context.Background(), req, testNow, testFleet("boot-1"), testAgingRate)
+	return st.Reserve(context.Background(), req, func() time.Time { return testNow }, testFleet("boot-1"), testAgingRate)
 }
 
 func ciRequest(key string) ReservationRequest {

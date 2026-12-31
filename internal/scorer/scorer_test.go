@@ -105,6 +105,16 @@ func TestTierOrdering(t *testing.T) {
 	heldLinux.Held = true
 	smallMem := idleHost("bee", "linux", 2652, 15182)
 	smallMem.Report.MemTotalGB, smallMem.Report.MemAvailGB = ptr(62.7), ptr(60.0)
+	pendingMem := idleHost("a", "linux", 2652, 15182)
+	pendingMem.Report.MemAvailGB = ptr(32.0)
+	pendingMem.Allocations = []Allocation{{MemGB: 16, PendingSample: true}}
+	lessMem := idleHost("b", "linux", 2652, 15182)
+	lessMem.Report.MemAvailGB = ptr(24.0)
+	missing := func(inGrace bool) Host {
+		h := idleHost("bee", "linux", 2652, 15182)
+		h.Freshness, h.Report, h.InStartupGrace = telemetry.FreshnessMissing, nil, inGrace
+		return h
+	}
 	for name, tc := range map[string]struct {
 		req     ResourceVector
 		hosts   []Host
@@ -122,7 +132,16 @@ func TestTierOrdering(t *testing.T) {
 		"cloud overflow prefers local":      {ResourceVector{PreferLinux: true, Overflow: OverflowCloud}, []Host{linux}, "bee", OutcomePlaced},
 		"impossible everywhere":             {ResourceVector{CPUCores: 25}, []Host{linux, mac}, "", OutcomeRejected},
 		"unmounted volume everywhere":       {ResourceVector{RequiredVolume: "/nope"}, []Host{linux, mac}, "", OutcomeQueued},
-		"memory above the reported total":   {ResourceVector{MemGB: 64}, []Host{smallMem}, "", OutcomeRejected},
+		"memory above the reported total":   {ResourceVector{MemGB: 64}, []Host{smallMem}, "", OutcomeQueued},
+		"memory above the configured total": {ResourceVector{MemGB: 65}, []Host{smallMem}, "", OutcomeRejected},
+		"memory granted since the report":   {ResourceVector{}, []Host{pendingMem, lessMem}, "b", OutcomePlaced},
+		"retained missing in grace":         {ResourceVector{RetainedHost: "bee"}, []Host{missing(true)}, "", OutcomeQueued},
+		"retained missing after grace":      {ResourceVector{RetainedHost: "bee"}, []Host{missing(false)}, "", OutcomeRetainedHostUnreachable},
+		"retained impossible in grace":      {ResourceVector{RetainedHost: "bee", CPUCores: 25}, []Host{missing(true)}, "", OutcomeRetainedHostUnreachable},
+		"overflow missing in grace":         {ResourceVector{Overflow: OverflowCloud}, []Host{drainedMac, missing(true)}, "", OutcomeQueued},
+		"overflow missing after grace":      {ResourceVector{Overflow: OverflowCloud}, []Host{drainedMac, missing(false)}, "", OutcomeOverflowCloud},
+		"overflow impossible in grace":      {ResourceVector{Overflow: OverflowCloud, CPUCores: 25}, []Host{missing(true)}, "", OutcomeOverflowCloud},
+		"reported host placed in grace":     {ResourceVector{Overflow: OverflowCloud}, []Host{mac, missing(true)}, "mini", OutcomePlaced},
 		"retained host held":                {ResourceVector{RetainedHost: "bee", Overflow: OverflowCloud}, []Host{heldLinux}, "", OutcomeQueued},
 	} {
 		if d := Pick(tc.req, tc.hosts); d.Host != tc.host || d.Outcome != tc.outcome {
@@ -174,14 +193,22 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		"sim user unset on host":         {req: ResourceVector{SimUser: "unfret"}, reason: "simUser"},
 		"simulators free":                {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 4) }},
 		"simulators reserved":            {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 5) }, reason: "simulators full"},
-		"simlock missing":                {req: ResourceVector{NeedsSimulator: true}, reason: "simlock telemetry missing"},
-		"simlock error":                  {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.SimlockError = "exit 1" }, reason: "simlock error: exit 1"},
-		"simlock error without request":  {mutate: func(h *Host) { h.Report.SimlockError = "exit 1" }},
-		"slot kind not configured":       {req: ResourceVector{SlotKind: "ci-linux"}, reason: "no ci-linux slots configured", slotCap: slotCap},
-		"boot ID missing":                {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Report.BootID = "" }, reason: "boot ID"},
-		"capacity units":                 {mutate: func(h *Host) { h.Allocations = taken("other", 4) }, reason: "capacity units", slotCap: slotCap},
-		"heavy-run slots":                {mutate: func(h *Host) { h.Config.HeavyRunSlots = 1; h.Report.HeavySlots = []int{1} }, reason: "heavy-run-turn slots", slotCap: slotCap},
-		"ci slots":                       {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Allocations = taken("ci-darwin", 2) }, reason: "ci-darwin slots taken", slotCap: slotCap},
+		"leased simulators not yet running": {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) {
+			h.Report.Simlock = &telemetry.SimlockStatus{MaxRunning: 2}
+			h.Allocations = []Allocation{{NeedsSimulator: true}, {NeedsSimulator: true}}
+		}, reason: "simulators full"},
+		"simulators granted since the report": {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) {
+			h.Report.Simlock = &telemetry.SimlockStatus{Running: 1, MaxRunning: 2}
+			h.Allocations = []Allocation{{NeedsSimulator: true, PendingSample: true}}
+		}, reason: "simulators full"},
+		"simlock missing":               {req: ResourceVector{NeedsSimulator: true}, reason: "simlock telemetry missing"},
+		"simlock error":                 {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.SimlockError = "exit 1" }, reason: "simlock error: exit 1"},
+		"simlock error without request": {mutate: func(h *Host) { h.Report.SimlockError = "exit 1" }},
+		"slot kind not configured":      {req: ResourceVector{SlotKind: "ci-linux"}, reason: "no ci-linux slots configured", slotCap: slotCap},
+		"boot ID missing":               {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Report.BootID = "" }, reason: "boot ID"},
+		"capacity units":                {mutate: func(h *Host) { h.Allocations = taken("other", 4) }, reason: "capacity units", slotCap: slotCap},
+		"heavy-run slots":               {mutate: func(h *Host) { h.Config.HeavyRunSlots = 1; h.Report.HeavySlots = []int{1} }, reason: "heavy-run-turn slots", slotCap: slotCap},
+		"ci slots":                      {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Allocations = taken("ci-darwin", 2) }, reason: "ci-darwin slots taken", slotCap: slotCap},
 		"ci slots lowered below a live index": {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) {
 			h.Config.CISlots = map[string]int{"ci-darwin": 1}
 			h.Allocations = []Allocation{{SlotKind: "ci-darwin", SlotIndex: 2}}
@@ -218,6 +245,39 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 				t.Errorf("retained: got %s %q (%s), want unreachable for %q", d.Outcome, d.Host, d.Reason, tc.reason)
 			}
 		})
+	}
+	for name, tc := range map[string]struct {
+		allocations []Allocation
+		holders     []telemetry.SlotHolder
+		legacySlots []int
+		want        int
+	}{
+		"one lease holding two slots does not hide an unstarted lease": {
+			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
+			[]telemetry.SlotHolder{{Slot: 1, LeaseID: "a", CWD: "/w"}, {Slot: 2, LeaseID: "a", CWD: "/w"}}, nil, 3},
+		"one holder matches one of two leases in its worktree": {
+			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
+			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w"}}, nil, 2},
+		"a lease ID match precedes a worktree match": {
+			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w"}},
+			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w"}, {Slot: 2, LeaseID: "a"}}, nil, 2},
+		"a ci holder does not hide a workerless lease in its worktree": {
+			[]Allocation{{LeaseID: "ci", SlotKind: "ci-linux", WorktreePath: "/w"}, {LeaseID: "a", WorktreePath: "/w"}},
+			[]telemetry.SlotHolder{{Slot: 1, LeaseID: "ci", CWD: "/w"}}, nil, 2},
+		"nested worktrees match their own holders": {
+			[]Allocation{{LeaseID: "a", WorktreePath: "/w"}, {LeaseID: "b", WorktreePath: "/w/nested"}},
+			[]telemetry.SlotHolder{{Slot: 1, CWD: "/w/nested"}, {Slot: 2, CWD: "/w"}}, nil, 2},
+		"slots without a holder count once": {
+			[]Allocation{{LeaseID: "a"}}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "a"}}, []int{1, 2}, 2},
+	} {
+		h := idleHost("linux-1", "linux", 1, 1)
+		h.Allocations, h.Report.HeavySlotHolders, h.Report.HeavySlots = tc.allocations, tc.holders, tc.legacySlots
+		for limit, want := range map[int]Outcome{tc.want: OutcomeQueued, tc.want + 1: OutcomePlaced} {
+			h.Config.HeavyRunSlots = limit
+			if d := Pick(ResourceVector{}, []Host{h}); d.Outcome != want {
+				t.Errorf("%s: with %d heavy-run slots got %s (%s), want %s", name, limit, d.Outcome, d.Reason, want)
+			}
+		}
 	}
 	if d := Pick(ResourceVector{RetainedHost: "gone"}, []Host{idleHost("mac-1", "darwin", 1, 1)}); d.Outcome != OutcomeRetainedHostUnreachable {
 		t.Errorf("unregistered retained host: got %s", d.Outcome)

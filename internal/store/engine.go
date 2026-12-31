@@ -210,7 +210,7 @@ func fromNanos(n int64) time.Time {
 }
 
 // Reserve records the request and runs a dispatch pass in one transaction. A replayed idempotency key returns the stored reservation.
-func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now time.Time, fleet Fleet, agingRate float64) (res Reservation, created bool, err error) {
+func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() time.Time, fleet Fleet, agingRate float64) (res Reservation, created bool, err error) {
 	canonical, err := json.Marshal(req)
 	if err != nil {
 		return Reservation{}, false, err
@@ -228,12 +228,13 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now time.Ti
 			return err
 		}
 		id, created = newID("rsv"), true
+		createdAt := now().UnixNano()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO reservations
 			(id, idempotency_key, request_hash, workload_kind, base_priority, slot_kind, cpu_cores, mem_gb, sim_user,
 			 needs_simulator, worktree_path, retained_host, overflow, state, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id, req.IdempotencyKey, string(canonical), req.WorkloadKind, req.BasePriority, req.SlotKind, req.CPUCores, req.MemGB, req.SimUser,
-			req.NeedsSimulator, req.WorktreePath, req.RetainedHost, req.Overflow, StatePending, now.UnixNano(), now.UnixNano()); err != nil {
+			req.NeedsSimulator, req.WorktreePath, req.RetainedHost, req.Overflow, StatePending, createdAt, createdAt); err != nil {
 			return fmt.Errorf("insert reservation: %w", err)
 		}
 		if err := dispatch(ctx, tx, now, fleet, agingRate); err != nil {
@@ -249,7 +250,7 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now time.Ti
 }
 
 // Dispatch runs one placement pass over every pending reservation.
-func (s *Store) Dispatch(ctx context.Context, now time.Time, fleet Fleet, agingRate float64) error {
+func (s *Store) Dispatch(ctx context.Context, now func() time.Time, fleet Fleet, agingRate float64) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		return dispatch(ctx, tx, now, fleet, agingRate)
 	})
@@ -295,7 +296,7 @@ func readPending(ctx context.Context, q querier) ([]allocator.Request, map[strin
 	return requests, lifecycles, nil
 }
 
-func dispatch(ctx context.Context, tx *sql.Tx, now time.Time, fleet Fleet, agingRate float64) error {
+func dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, fleet Fleet, agingRate float64) error {
 	pending, lifecycles, err := readPending(ctx, tx)
 	if err != nil {
 		return err
@@ -313,9 +314,10 @@ func dispatch(ctx context.Context, tx *sql.Tx, now time.Time, fleet Fleet, aging
 			bootIDs[h.Config.Host] = h.Report.BootID
 		}
 	}
-	plan, _ := allocator.Plan(pending, hosts, now, agingRate)
+	grantedAt := now()
+	plan, _ := allocator.Plan(pending, hosts, grantedAt, agingRate)
 	for _, p := range plan {
-		if err := persist(ctx, tx, p, lifecycles[p.Request.ID], bootIDs[p.Decision.Host], now); err != nil {
+		if err := persist(ctx, tx, p, lifecycles[p.Request.ID], bootIDs[p.Decision.Host], grantedAt); err != nil {
 			return fmt.Errorf("persist decision for %s: %w", p.Request.ID, err)
 		}
 	}
@@ -406,11 +408,8 @@ func occupiedFleet(ctx context.Context, q querier, fleet Fleet) ([]scorer.Host, 
 	for i := range hosts {
 		o := occupancy[hosts[i].Config.Host]
 		hosts[i].Drained, hosts[i].Allocations = o.Drained, o.Allocations
-		if hosts[i].Report == nil {
-			continue
-		}
 		for j := range o.Allocations {
-			o.Allocations[j].PendingSample = o.Allocations[j].GrantedAt.After(hosts[i].Report.SampledAt)
+			o.Allocations[j].PendingSample = !o.Allocations[j].GrantedAt.Before(hosts[i].ReceivedAt)
 		}
 	}
 	return hosts, nil
@@ -455,7 +454,7 @@ func (s *Store) Occupancy(ctx context.Context) (map[string]HostOccupancy, error)
 }
 
 // Preview scores the request against the live fleet, after every pending reservation, without recording anything.
-func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now time.Time, fleet Fleet, agingRate float64) (d scorer.Decision, err error) {
+func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now func() time.Time, fleet Fleet, agingRate float64) (d scorer.Decision, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		pending, _, err := readPending(ctx, tx)
 		if err != nil {
@@ -465,7 +464,7 @@ func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now time
 		if err != nil {
 			return err
 		}
-		_, hosts = allocator.Plan(pending, hosts, now, agingRate)
+		_, hosts = allocator.Plan(pending, hosts, now(), agingRate)
 		d = scorer.Pick(req, hosts)
 		return nil
 	})
@@ -734,11 +733,7 @@ func (s *Store) EachDecision(ctx context.Context, f DecisionFilter, each func(De
 	if f.Limit > 0 {
 		limit = f.Limit
 	}
-	q := s.ro
-	if q == nil {
-		q = s.db
-	}
-	return queryEach(ctx, q, func(rows *sql.Rows) (DecisionRecord, error) {
+	return queryEach(ctx, s.ro, func(rows *sql.Rows) (DecisionRecord, error) {
 		var (
 			d          DecisionRecord
 			candidates string

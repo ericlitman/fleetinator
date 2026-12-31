@@ -32,7 +32,7 @@ func EffectivePriority(basePriority int, waited time.Duration, agingRate float64
 }
 
 // Plan runs one dispatch pass. It returns a decision for every pending request in effective-priority order, and the hosts with the grants and holds of the pass.
-// A request that waits for shared capacity holds the hosts it waits for until the pass ends.
+// A request that waits for shared capacity holds the hosts whose allocations it waits for until the pass ends.
 func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float64) ([]Placement, []scorer.Host) {
 	plan := make([]Placement, len(pending))
 	for i, r := range pending {
@@ -71,8 +71,8 @@ func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float
 			})
 		case scorer.OutcomeQueued:
 			for _, c := range d.Candidates {
-				if c.Status == scorer.StatusFull {
-					byName[c.Host].Held = true
+				if h := byName[c.Host]; c.Status == scorer.StatusFull && len(h.Allocations) > 0 {
+					h.Held = true
 				}
 			}
 		}

@@ -155,13 +155,14 @@ func (c liveConfig) authorized(r *http.Request, tokenKey string) bool {
 	return ok && auth.ConstantTimeEqual(presented, c.tokens[tokenKey])
 }
 
-func (s *Server) operator(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) operator(next func(http.ResponseWriter, *http.Request, liveConfig)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.config().authorized(r, OperatorTokenKey) {
+		cfg := s.config()
+		if !cfg.authorized(r, OperatorTokenKey) {
 			writeUnauthorized(w)
 			return
 		}
-		next(w, r)
+		next(w, r, cfg)
 	}
 }
 
@@ -193,16 +194,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, live liveConfig) {
 	occupancy, err := s.store.Occupancy(r.Context())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	reg := s.config().reg
 	shh := s.cache.Shhwitch()
-	hosts := make([]HostStatus, 0, len(reg.Hosts))
-	for _, cfg := range reg.Hosts {
+	hosts := make([]HostStatus, 0, len(live.reg.Hosts))
+	for _, cfg := range live.reg.Hosts {
 		occupied := occupancy[cfg.Host]
 		hs := HostStatus{
 			Config:             cfg,
