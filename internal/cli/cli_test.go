@@ -43,6 +43,10 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte(raw), 0600); err != nil {
 		t.Fatalf("write hosts.json: %v", err)
 	}
+	tokensPath := filepath.Join(dir, "tokens.json")
+	if err := os.WriteFile(tokensPath, []byte(`{"linux-1":"host-token","operator":"operator-token"}`), 0600); err != nil {
+		t.Fatalf("write tokens.json: %v", err)
+	}
 
 	var stdout, stderr bytes.Buffer
 	if err := Run(ctx, []string{"hosts", "validate", "--file", hostsPath}, "v-test", &stdout, &stderr); err != nil {
@@ -98,6 +102,8 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 		{"server", "--hosts", hostsPath, "--tokens", "--server=https://user:topsecret@example.test/v1"},
 		{"hosts", "validate", "--file", "--server=https://user:topsecret@example.test"},
 		{"server", "--tokens", "tokens.json", "--hosts", "--server=https://user:topsecret@example.test"},
+		{"server", "--hosts", hostsPath, "--tokens", tokensPath, "--listen", "--shhwitch-url=https://user:topsecret@example.test"},
+		{"agent", "--host", "--server=https://user:topsecret@example.test", "--server", "http://127.0.0.1:8325", "--token-file", tokensPath},
 		{"backup", "--out", filepath.Join(dir, "unused.db"), "extra"},
 		{"backup", "--out", backupPath},
 		{"hosts", "validate", "--file", hostsPath, "extra"},

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
+	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
 
@@ -37,8 +38,8 @@ type Agent struct {
 }
 
 func New(cfg Config) (*Agent, error) {
-	if strings.TrimSpace(cfg.Host) == "" {
-		return nil, errors.New("agent requires host name")
+	if !registry.HostNameRe.MatchString(cfg.Host) {
+		return nil, errors.New("agent requires valid host name")
 	}
 	if strings.TrimSpace(cfg.ServerURL) == "" {
 		return nil, errors.New("agent requires server URL")

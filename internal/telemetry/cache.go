@@ -137,9 +137,6 @@ func (c *Cache) PollShhwitchOnce(ctx context.Context, client *http.Client, healt
 }
 
 func (c *Cache) StartShhwitchPoller(ctx context.Context, client *http.Client, healthURL string) {
-	if healthURL == "" {
-		return
-	}
 	if client == nil {
 		client = &http.Client{
 			Timeout:       4 * time.Second,

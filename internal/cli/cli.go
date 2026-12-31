@@ -124,8 +124,6 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	hostsPath := fs.String("hosts", "", hostsFileUsage)
 	tokensPath := fs.String("tokens", "", "path to per-host bearer tokens JSON (mode 0600 in 0700 dir)")
-	listen := fs.String("listen", "127.0.0.1:8325", "HTTP listen address")
-	shhwitchURL := fs.String("shhwitch-url", "http://127.0.0.1:8322/health", "shhwitch health URL (empty disables)")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}
@@ -150,10 +148,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	defer func() { _ = st.Close() }()
 
 	cache := telemetry.NewCache(nil)
-	srv, err := server.New(server.Config{
-		HostsPath:  *hostsPath,
-		TokensPath: *tokensPath,
-	}, st, cache)
+	srv, err := server.New(server.Config{HostsPath: *hostsPath, TokensPath: *tokensPath}, st, cache)
 	if err != nil {
 		return err
 	}
@@ -161,10 +156,10 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL)
+	cache.StartShhwitchPoller(runCtx, nil, "http://127.0.0.1:8322/health")
 
-	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", dbPath)
-	return srv.RunHTTP(runCtx, *listen)
+	logger.Info("starting fleetinator server", "listen", "127.0.0.1:8325")
+	return srv.RunHTTP(runCtx, "127.0.0.1:8325")
 }
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
@@ -194,7 +189,7 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	logger.Info("starting fleetinator agent", "host", *host, "server", auth.RedactURL(*serverURL))
+	logger.Info("starting fleetinator agent", "server", auth.RedactURL(*serverURL))
 	return ag.Run(ctx)
 }
 

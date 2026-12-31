@@ -15,7 +15,7 @@ import (
 
 const SupportedVersion = 1
 
-var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+var HostNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 type Registry struct {
 	Version       int               `json:"version"`
@@ -111,52 +111,51 @@ func (r Registry) Validate() error {
 	}
 	seen := make(map[string]bool, len(r.Hosts))
 	for _, h := range r.Hosts {
-		name := strings.TrimSpace(h.Host)
-		if name == "" || name != h.Host || !hostNameRe.MatchString(name) {
+		if !HostNameRe.MatchString(h.Host) {
 			return fmt.Errorf("invalid host name %q", h.Host)
 		}
-		if name == "operator" {
-			return fmt.Errorf("host name %q is reserved for the operator token", name)
+		if h.Host == "operator" {
+			return fmt.Errorf("host name %q is reserved for the operator token", h.Host)
 		}
-		if seen[name] {
-			return fmt.Errorf("duplicate host %q", name)
+		if seen[h.Host] {
+			return fmt.Errorf("duplicate host %q", h.Host)
 		}
-		seen[name] = true
+		seen[h.Host] = true
 		if h.OS != "linux" && h.OS != "darwin" {
-			return fmt.Errorf("host %q: os must be linux or darwin, got %q", name, h.OS)
+			return fmt.Errorf("host %q: os must be linux or darwin, got %q", h.Host, h.OS)
 		}
 		if h.Weight < 0 {
-			return fmt.Errorf("host %q: weight must be >= 0, got %d", name, h.Weight)
+			return fmt.Errorf("host %q: weight must be >= 0, got %d", h.Host, h.Weight)
 		}
 		if h.AgentURL != "" {
 			if err := validateHTTPURL(h.AgentURL); err != nil {
-				return fmt.Errorf("host %q agentUrl: %w", name, err)
+				return fmt.Errorf("host %q agentUrl: %w", h.Host, err)
 			}
 		}
 		if h.Weight > 0 {
 			if h.SingleCore <= 0 || h.MultiCore <= 0 {
-				return fmt.Errorf("host %q: active host (weight=%d) requires positive singleCore and multiCore benchmarks", name, h.Weight)
+				return fmt.Errorf("host %q: active host (weight=%d) requires positive singleCore and multiCore benchmarks", h.Host, h.Weight)
 			}
 			if h.TotalCPUCores <= 0 || h.TotalMemGB <= 0 {
-				return fmt.Errorf("host %q: active host requires positive totalCpuCores and totalMemGb", name)
+				return fmt.Errorf("host %q: active host requires positive totalCpuCores and totalMemGb", h.Host)
 			}
 			if h.CapacityUnits <= 0 {
-				return fmt.Errorf("host %q: active host requires positive capacityUnits", name)
+				return fmt.Errorf("host %q: active host requires positive capacityUnits", h.Host)
 			}
 			if h.HeavyRunSlots <= 0 {
-				return fmt.Errorf("host %q: active host requires positive heavyRunSlots", name)
+				return fmt.Errorf("host %q: active host requires positive heavyRunSlots", h.Host)
 			}
 		}
 		if h.HeavyRunMinFreeGB != nil && *h.HeavyRunMinFreeGB < 0 {
-			return fmt.Errorf("host %q: heavyRunMinFreeGb must be >= 0", name)
+			return fmt.Errorf("host %q: heavyRunMinFreeGb must be >= 0", h.Host)
 		}
 		for kind, count := range h.CISlots {
 			if strings.TrimSpace(kind) == "" || count < 0 {
-				return fmt.Errorf("host %q: invalid ciSlots entry %q=%d", name, kind, count)
+				return fmt.Errorf("host %q: invalid ciSlots entry %q=%d", h.Host, kind, count)
 			}
 		}
 		if h.Simlock != nil && (h.Simlock.MaxRunning < 0 || h.Simlock.MaxDevices < 0) {
-			return fmt.Errorf("host %q: simlock limits must be >= 0", name)
+			return fmt.Errorf("host %q: simlock limits must be >= 0", h.Host)
 		}
 	}
 	return nil

@@ -12,7 +12,7 @@ CGO_ENABLED=0 go build .
 
 ## Subcommands
 
-- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> --listen 127.0.0.1:8325`
+- `fleetinator server --hosts <hosts.json> --tokens <tokens.json>`
 - `fleetinator agent --host <name> --server <url> --token-file <host.token>`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
 - `fleetinator backup --out <backup.db>`
@@ -118,12 +118,11 @@ To restore a backup, run these steps in one shell:
    systemctl --user stop fleetinator-server
    ```
 
-2. Set `BACKUP` to the backup file and `LISTEN` to the `--listen` address of the server (default `127.0.0.1:8325`).
+2. Set `BACKUP` to the backup file.
 
    ```sh
    BACKUP=/path/to/backup.db
    DB=~/.local/state/fleetinator/fleetinator.db
-   LISTEN=127.0.0.1:8325
    ```
 
 3. Stage the backup next to the database and verify the staged copy with `sqlite3`. Then move the old database and its sidecar files into a recovery directory, and move the staged backup into place. SQLite would otherwise apply the old sidecar files to the restored database.
@@ -153,7 +152,7 @@ To restore a backup, run these steps in one shell:
 
    ```sh
    systemctl --user start fleetinator-server
-   curl -sf --retry 5 --retry-connrefused "http://$LISTEN/health"
+   curl -sf --retry 5 --retry-connrefused http://127.0.0.1:8325/health
    ```
 
    `/health` does not check the restored data. Keep `$PRE_DIR` until you have verified the contents of the restored database and no longer need the old one.
