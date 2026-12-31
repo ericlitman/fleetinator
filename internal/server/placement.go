@@ -124,7 +124,7 @@ func (s *Server) handleConfirmExit(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if err != nil || !s.authorized(r, host) {
+	if err != nil || !s.config().authorized(r, host) {
 		writeUnauthorized(w)
 		return
 	}
@@ -141,7 +141,7 @@ func (s *Server) handlePick(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	decision, err := s.store.Preview(r.Context(), req, s.fleet)
+	decision, err := s.store.Preview(r.Context(), req, s.cfg.Now(), s.fleet, s.cfg.AgingRate)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -192,12 +192,29 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Limit = limit
 	}
-	decisions, err := s.store.Decisions(r.Context(), filter)
-	if err != nil {
+	const opening = `{"decisions":[`
+	separator := opening
+	w.Header().Set("Content-Type", "application/json")
+	err := s.store.EachDecision(r.Context(), filter, func(d store.DecisionRecord) error {
+		record, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "%s%s", separator, record)
+		separator = ","
+		return err
+	})
+	switch {
+	case err != nil && separator == opening:
 		s.writeStoreError(w, err)
-		return
+	case err != nil:
+		s.cfg.Logger.Error("decisions response aborted", "err", err)
+		panic(http.ErrAbortHandler)
+	case separator == opening:
+		_, _ = fmt.Fprintln(w, opening+"]}")
+	default:
+		_, _ = fmt.Fprintln(w, "]}")
 	}
-	writeJSON(w, http.StatusOK, DecisionsResponse{Decisions: decisions})
 }
 
 func (s *Server) writeReservation(w http.ResponseWriter, res store.Reservation, err error) {

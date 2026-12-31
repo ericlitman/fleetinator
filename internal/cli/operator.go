@@ -17,6 +17,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/scorer"
@@ -85,6 +86,23 @@ func (c operatorClient) do(ctx context.Context, method string, query url.Values,
 		return nil, fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return body, nil
+}
+
+func sanitizeCell(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func writeRow(w io.Writer, cells ...any) {
+	row := make([]string, len(cells))
+	for i, cell := range cells {
+		row[i] = sanitizeCell(fmt.Sprint(cell))
+	}
+	_, _ = fmt.Fprintln(w, strings.Join(row, "\t"))
 }
 
 func parseWithTarget(fs *flag.FlagSet, target string, args []string, stderr io.Writer) (value string, helped bool, err error) {
@@ -184,10 +202,11 @@ func runPick(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintf(tw, "%s\t%s\n\n", d.Outcome, d.Host)
-	_, _ = fmt.Fprintln(tw, "HOST\tSTATUS\tTIER\tSCORE\tREASON")
+	writeRow(tw, d.Outcome, d.Host)
+	writeRow(tw)
+	writeRow(tw, "HOST", "STATUS", "TIER", "SCORE", "REASON")
 	for _, c := range d.Candidates {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%.2f\t%s\n", c.Host, c.Status, c.Tier, c.Score, cmp.Or(c.Reason, "-"))
+		writeRow(tw, c.Host, c.Status, c.Tier, fmt.Sprintf("%.2f", c.Score), cmp.Or(c.Reason, "-"))
 	}
 	return tw.Flush()
 }
@@ -221,11 +240,10 @@ func runDecisions(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TIME\tWORKLOAD\tOUTCOME\tHOST\tPRIORITY\tSCORE\tRESERVATION\tREASON")
+	writeRow(tw, "TIME", "WORKLOAD", "OUTCOME", "HOST", "PRIORITY", "SCORE", "RESERVATION", "REASON")
 	for _, d := range resp.Decisions {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%.2f\t%.2f\t%s\t%s\n",
-			d.CreatedAt.Format(time.RFC3339), d.WorkloadKind, d.Outcome, cmp.Or(d.SelectedHost, "-"),
-			d.EffectivePriority, d.Score, d.ReservationID, cmp.Or(d.Reason, "-"))
+		writeRow(tw, d.CreatedAt.Format(time.RFC3339), d.WorkloadKind, d.Outcome, cmp.Or(d.SelectedHost, "-"),
+			fmt.Sprintf("%.2f", d.EffectivePriority), fmt.Sprintf("%.2f", d.Score), d.ReservationID, cmp.Or(d.Reason, "-"))
 	}
 	return tw.Flush()
 }

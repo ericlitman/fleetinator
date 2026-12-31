@@ -257,7 +257,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "HOST\tOS\tFRESHNESS\tDRAINED\tACTIVE\tUNKNOWN\tCPU%\tMEM_AVAIL\tDISK_FREE\tHEAVY(LEASED+UNLEASED)\tPRESSURE\tSIMS\tSHHWITCH")
+	writeRow(tw, "HOST", "OS", "FRESHNESS", "DRAINED", "ACTIVE", "UNKNOWN", "CPU%", "MEM_AVAIL", "DISK_FREE", "HEAVY(LEASED+UNLEASED)", "PRESSURE", "SIMS", "SHHWITCH")
 	for _, h := range st.Hosts {
 		drainedStr, cpuStr, memStr, diskStr, heavyStr, pressureStr, simStr, shhStr := "-", "-", "-", "-", "-", "-", "-", "-"
 		if h.Drained {
@@ -274,6 +274,9 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 				diskStr = fmt.Sprintf("%.0fG", h.Telemetry.Disks[0].FreeGB)
 			}
 			heavyStr = "err"
+			if h.LeasedHeavySlots+h.UnleasedHeavySlots == 0 {
+				h.UnleasedHeavySlots = len(h.Telemetry.HeavySlots)
+			}
 			if h.Telemetry.HeavySlotError == "" {
 				heavyStr = fmt.Sprintf("%d+%d/%d", h.LeasedHeavySlots, h.UnleasedHeavySlots, h.Config.HeavyRunSlots)
 			}
@@ -289,8 +292,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if h.Shhwitch != nil {
 			shhStr = h.Shhwitch.State
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			h.Config.Host, h.Config.OS, h.Freshness, drainedStr, h.ActiveReservations, h.UnknownCount,
+		writeRow(tw, h.Config.Host, h.Config.OS, h.Freshness, drainedStr, h.ActiveReservations, h.UnknownCount,
 			cpuStr, memStr, diskStr, heavyStr, pressureStr, simStr, shhStr)
 	}
 	return tw.Flush()

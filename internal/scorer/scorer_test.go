@@ -101,6 +101,10 @@ func TestTierOrdering(t *testing.T) {
 	busyLinux.Drained = true
 	drainedMac := mac
 	drainedMac.Drained = true
+	heldLinux := linux
+	heldLinux.Held = true
+	smallMem := idleHost("bee", "linux", 2652, 15182)
+	smallMem.Report.MemTotalGB, smallMem.Report.MemAvailGB = ptr(62.7), ptr(60.0)
 	for name, tc := range map[string]struct {
 		req     ResourceVector
 		hosts   []Host
@@ -117,7 +121,9 @@ func TestTierOrdering(t *testing.T) {
 		"cloud overflow":                    {ResourceVector{PreferLinux: true, Overflow: OverflowCloud}, []Host{busyLinux, mac}, "", OutcomeOverflowCloud},
 		"cloud overflow prefers local":      {ResourceVector{PreferLinux: true, Overflow: OverflowCloud}, []Host{linux}, "bee", OutcomePlaced},
 		"impossible everywhere":             {ResourceVector{CPUCores: 25}, []Host{linux, mac}, "", OutcomeRejected},
-		"unreported volume everywhere":      {ResourceVector{RequiredVolume: "/nope"}, []Host{linux, mac}, "", OutcomeRejected},
+		"unmounted volume everywhere":       {ResourceVector{RequiredVolume: "/nope"}, []Host{linux, mac}, "", OutcomeQueued},
+		"memory above the reported total":   {ResourceVector{MemGB: 64}, []Host{smallMem}, "", OutcomeRejected},
+		"retained host held":                {ResourceVector{RetainedHost: "bee", Overflow: OverflowCloud}, []Host{heldLinux}, "", OutcomeQueued},
 	} {
 		if d := Pick(tc.req, tc.hosts); d.Host != tc.host || d.Outcome != tc.outcome {
 			t.Errorf("%s: got %s %q (%s), want %s %q", name, d.Outcome, d.Host, d.Reason, tc.outcome, tc.host)
@@ -173,9 +179,18 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		"simlock error without request":  {mutate: func(h *Host) { h.Report.SimlockError = "exit 1" }},
 		"slot kind not configured":       {req: ResourceVector{SlotKind: "ci-linux"}, reason: "no ci-linux slots configured", slotCap: slotCap},
 		"boot ID missing":                {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Report.BootID = "" }, reason: "boot ID"},
-		"capacity units":                 {mutate: func(h *Host) { h.Allocations = taken("", 4) }, reason: "capacity units", slotCap: slotCap},
+		"capacity units":                 {mutate: func(h *Host) { h.Allocations = taken("other", 4) }, reason: "capacity units", slotCap: slotCap},
 		"heavy-run slots":                {mutate: func(h *Host) { h.Config.HeavyRunSlots = 1; h.Report.HeavySlots = []int{1} }, reason: "heavy-run-turn slots", slotCap: slotCap},
 		"ci slots":                       {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) { h.Allocations = taken("ci-darwin", 2) }, reason: "ci-darwin slots taken", slotCap: slotCap},
+		"ci slots lowered below a live index": {req: ResourceVector{SlotKind: "ci-darwin"}, mutate: func(h *Host) {
+			h.Config.CISlots = map[string]int{"ci-darwin": 1}
+			h.Allocations = []Allocation{{SlotKind: "ci-darwin", SlotIndex: 2}}
+		}, reason: "all 1 ci-darwin slots taken", slotCap: slotCap},
+		"heavy-run slot held by a ci worker": {mutate: func(h *Host) {
+			h.Config.HeavyRunSlots = 2
+			h.Allocations = []Allocation{{LeaseID: "ci", SlotKind: "ci-darwin", SlotIndex: 1}, {LeaseID: "new"}}
+			h.Report.HeavySlotHolders = []telemetry.SlotHolder{{Slot: 1, LeaseID: "ci"}}
+		}, reason: "heavy-run-turn slots", slotCap: slotCap},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, other := idleHost("mac-1", "darwin", 2000, 20000), idleHost("mac-2", "darwin", 4000, 40000)

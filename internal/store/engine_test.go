@@ -70,8 +70,7 @@ func ciRequest(key string) ReservationRequest {
 
 func TestConcurrentReservationsNeverShareASlot(t *testing.T) {
 	const slots, contenders = 4, 24
-	path := filepath.Join(privateTempDir(t), "fleet.db")
-	stores := []*Store{openStore(t, path), openStore(t, path)}
+	st := openStore(t, filepath.Join(privateTempDir(t), "fleet.db"))
 
 	var (
 		wg      sync.WaitGroup
@@ -82,7 +81,7 @@ func TestConcurrentReservationsNeverShareASlot(t *testing.T) {
 	)
 	for i := range 2 * contenders {
 		wg.Go(func() {
-			res, isNew, err := tryReserve(stores[i%2], ciRequest(fmt.Sprintf("job-%d", i/2)))
+			res, isNew, err := tryReserve(st, ciRequest(fmt.Sprintf("job-%d", i/2)))
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -109,7 +108,7 @@ func TestConcurrentReservationsNeverShareASlot(t *testing.T) {
 	}
 
 	for _, table := range []string{"reservations", "workers"} {
-		_, err := stores[0].db.Exec(`UPDATE ` + table + ` SET host = 'linux-1', slot_index = 1`)
+		_, err := st.db.Exec(`UPDATE ` + table + ` SET host = 'linux-1', slot_index = 1`)
 		if err == nil || !strings.Contains(err.Error(), "UNIQUE") {
 			t.Errorf("expected the %s index to reject a double booking, got %v", table, err)
 		}

@@ -18,6 +18,7 @@ import (
 
 type Store struct {
 	db *sql.DB
+	ro *sql.DB
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -165,12 +166,12 @@ func checkExistingAt(dirFD int, base string, makePrivate bool) error {
 	return nil
 }
 
-const connectionParams = "&_txlock=immediate" +
-	"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
+const connectionParams = "&_txlock=immediate&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
+const readOnlyParams = "&_pragma=query_only(ON)"
 
-func sqliteURI(absPath, mode string) string {
+func sqliteURI(absPath, mode, params string) string {
 	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(absPath)
-	return "file:" + escaped + "?mode=" + mode + connectionParams
+	return "file:" + escaped + "?mode=" + mode + params
 }
 
 func openDB(ctx context.Context, path string, create bool) (*Store, error) {
@@ -192,7 +193,7 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 		return nil, fmt.Errorf("prepare db files: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", sqliteURI(resolved, mode))
+	db, err := sql.Open("sqlite", sqliteURI(resolved, mode, connectionParams))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -207,6 +208,19 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if create {
+		ro, err := sql.Open("sqlite", sqliteURI(resolved, "ro", readOnlyParams))
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		ro.SetMaxIdleConns(1)
+		if err := ro.PingContext(ctx); err != nil {
+			_ = errors.Join(ro.Close(), db.Close())
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		st.ro = ro
 	}
 	return st, nil
 }
@@ -224,6 +238,9 @@ func (s *Store) initialize(ctx context.Context) error {
 }
 
 func (s *Store) Close() error {
+	if s.ro != nil {
+		return errors.Join(s.ro.Close(), s.db.Close())
+	}
 	return s.db.Close()
 }
 

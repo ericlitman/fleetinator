@@ -31,9 +31,9 @@ func EffectivePriority(basePriority int, waited time.Duration, agingRate float64
 	return float64(basePriority) - agingRate*waited.Seconds()
 }
 
-// Plan runs one dispatch pass and returns a decision for every pending request in effective-priority order.
+// Plan runs one dispatch pass. It returns a decision for every pending request in effective-priority order, and the hosts with the grants and holds of the pass.
 // A request that waits for shared capacity holds the hosts it waits for until the pass ends.
-func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float64) []Placement {
+func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float64) ([]Placement, []scorer.Host) {
 	plan := make([]Placement, len(pending))
 	for i, r := range pending {
 		plan[i] = Placement{Request: r, EffectivePriority: EffectivePriority(r.BasePriority, now.Sub(r.CreatedAt), agingRate)}
@@ -60,11 +60,14 @@ func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float
 		case scorer.OutcomePlaced:
 			h := byName[d.Host]
 			h.Allocations = append(h.Allocations, scorer.Allocation{
-				WorktreePath: req.WorktreePath,
-				SlotKind:     req.Resources.SlotKind,
-				SlotIndex:    d.SlotIndex,
-				CPUCores:     req.Resources.CPUCores,
-				MemGB:        req.Resources.MemGB,
+				WorktreePath:   req.WorktreePath,
+				SlotKind:       req.Resources.SlotKind,
+				SlotIndex:      d.SlotIndex,
+				CPUCores:       req.Resources.CPUCores,
+				MemGB:          req.Resources.MemGB,
+				NeedsSimulator: req.Resources.NeedsSimulator,
+				GrantedAt:      now,
+				PendingSample:  true,
 			})
 		case scorer.OutcomeQueued:
 			for _, c := range d.Candidates {
@@ -74,5 +77,5 @@ func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float
 			}
 		}
 	}
-	return plan
+	return plan, hosts
 }

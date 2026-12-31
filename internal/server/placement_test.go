@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -94,10 +95,20 @@ func (f *fixture) call(token, method, path, body string, wantStatus int, out any
 	}
 }
 
+const idleSample = `"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":32,"disks":[{"path":"/","freeGb":100}]`
+
+func (f *fixture) sampleBody(fields string, offset time.Duration) string {
+	return `{"host":"linux-1","sampledAt":"` + f.now.Add(offset).Format(time.RFC3339Nano) + `",` + fields + `}`
+}
+
+func (f *fixture) sample(fields string, offset time.Duration) {
+	f.t.Helper()
+	f.call("tok-1", http.MethodPost, "/v1/telemetry/linux-1", f.sampleBody(fields, offset), http.StatusAccepted, nil)
+}
+
 func (f *fixture) report(bootID string) {
 	f.t.Helper()
-	f.call("tok-1", http.MethodPost, "/v1/telemetry/linux-1", `{"host":"linux-1","bootId":"`+bootID+`","sampledAt":"2026-12-31T12:00:00Z",
-		"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":32,"disks":[{"path":"/","freeGb":100}]}`, http.StatusAccepted, nil)
+	f.sample(`"bootId":"`+bootID+`",`+idleSample, 0)
 }
 
 func (f *fixture) reserve(key, extra string) store.Reservation {
@@ -166,7 +177,7 @@ func TestSilentWorkerKeepsItsSlotUntilAReleasePath(t *testing.T) {
 			f.report("boot-1")
 			f.report("")
 			f.report("boot-1")
-			f.call("op", http.MethodPost, "/v1/assignments/"+res.AssignmentID+"/release", "", http.StatusOK, nil)
+			f.call("op", http.MethodPost, "/v1/assignments/"+res.AssignmentID+"/release", "", http.StatusConflict, nil)
 			f.call("op", http.MethodPost, "/v1/workers/"+res.WorkerID+"/confirm-exit", "", http.StatusUnauthorized, nil)
 			f.call("tok-2", http.MethodPost, "/v1/workers/"+res.WorkerID+"/confirm-exit", "", http.StatusUnauthorized, nil)
 			f.reconcileAfter(0)
@@ -214,7 +225,103 @@ func TestCallerReleaseDrainsWorker(t *testing.T) {
 	f.call("op", http.MethodPost, "/v1/assignments/"+res.AssignmentID+"/release", "", http.StatusOK, nil)
 	f.expect(res.ID, store.StateGranted, store.WorkerDraining)
 	f.call("op", http.MethodPost, "/v1/assignments/"+res.AssignmentID+"/heartbeat", "", http.StatusConflict, nil)
-	f.expect(f.reserve("next", ciSlot).ID, store.StatePending, "")
+	waiting := f.reserve("next", ciSlot)
+	f.expect(waiting.ID, store.StatePending, "")
+
+	f.reconcileAfter(telemetry.SilentAfter + time.Second)
+	f.report("boot-1")
+	f.reconcileAfter(0)
+	f.expect(res.ID, store.StateUnknown, store.WorkerDraining)
+	f.expect(waiting.ID, store.StatePending, "")
+	if d := f.pick(); d.Outcome != scorer.OutcomeQueued {
+		t.Fatalf("expected a host with unknown work to be excluded, got %+v", d)
+	}
+	f.call("tok-1", http.MethodPost, "/v1/workers/"+res.WorkerID+"/confirm-exit", "", http.StatusOK, nil)
+	f.expect(res.ID, store.StateReleased, store.WorkerExited)
+	f.expect(waiting.ID, store.StateGranted, store.WorkerStarting)
+}
+
+func TestDelayedPreRebootReportIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.sample(`"bootId":"boot-2",`+idleSample, 10*time.Second)
+	res := f.reserve("job", ciSlot)
+	var ack struct{ Accepted, Stale bool }
+	f.call("tok-1", http.MethodPost, "/v1/telemetry/linux-1", f.sampleBody(`"bootId":"boot-1",`+idleSample, 0), http.StatusAccepted, &ack)
+	if ack.Accepted || !ack.Stale {
+		t.Errorf("expected the delayed report to be refused as stale, got %+v", ack)
+	}
+	f.expect(res.ID, store.StateGranted, store.WorkerStarting)
+	var status StatusResponse
+	f.call("op", http.MethodGet, "/v1/status", "", http.StatusOK, &status)
+	if boot := status.Hosts[0].Telemetry.BootID; boot != "boot-2" {
+		t.Errorf("cached boot is %q, want boot-2", boot)
+	}
+}
+
+func TestGrantsBeforeTheNextReportConsumeItsCapacity(t *testing.T) {
+	const mac = `{"version":1,"hosts":[{"host":"linux-1","alwaysOn":true,"weight":100,"os":"darwin","singleCore":1,"multiCore":1,
+		"totalCpuCores":16,"totalMemGb":64,"capacityUnits":4,"heavyRunSlots":3}]}`
+	for name, tc := range map[string]struct{ before, request, after string }{
+		"cpu":        {`"cpuUsedPercent":50,"memAvailRatio":1,"memAvailGb":64`, `"cpuCores":6`, `"cpuUsedPercent":62.5,"memAvailRatio":1,"memAvailGb":64`},
+		"memory":     {`"cpuUsedPercent":0,"memAvailRatio":0.25,"memAvailGb":16`, `"cpuCores":0,"memGb":12`, `"cpuUsedPercent":0,"memAvailRatio":0.2,"memAvailGb":12`},
+		"simulators": {`"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`, `"cpuCores":0,"needsSimulator":true`, `"cpuUsedPercent":0,"memAvailRatio":1,"memAvailGb":64,"simlock":{"running":1,"maxRunning":2}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("hosts.json", mac)
+			if err := f.srv.Reload(); err != nil {
+				t.Fatalf("Reload: %v", err)
+			}
+			const disks = `,"disks":[{"path":"/","freeGb":100}]`
+			f.sample(tc.before+disks, 0)
+			f.now = f.now.Add(time.Second)
+			reserve := func(key string) (res store.Reservation) {
+				f.call("op", http.MethodPost, "/v1/reservations", `{"idempotencyKey":"`+key+`","workloadKind":"test","basePriority":4,`+tc.request+`}`, http.StatusCreated, &res)
+				return res
+			}
+			first, second := reserve("first"), reserve("second")
+			f.expect(first.ID, store.StateActive, "")
+			f.expect(second.ID, store.StatePending, "")
+
+			f.sample(tc.after+disks, time.Second)
+			f.reconcileAfter(0)
+			f.expect(second.ID, store.StateActive, "")
+		})
+	}
+}
+
+func TestPickSeesCapacityHeldByPendingWork(t *testing.T) {
+	f := newFixture(t)
+	f.report("boot-1")
+	f.reserve("running", `,"cpuCores":8`)
+	f.expect(f.reserve("big", `,"cpuCores":12`).ID, store.StatePending, "")
+	f.now = f.now.Add(time.Second)
+	picked := f.pick()
+	reserved := f.reserve("small", "")
+	if picked.Outcome != scorer.OutcomeQueued || picked.Candidates[0].Status != scorer.StatusHeld || reserved.Outcome != picked.Outcome || reserved.Reason != picked.Reason {
+		t.Fatalf("pick = %+v, reservation = %s (%s)", picked, reserved.Outcome, reserved.Reason)
+	}
+}
+
+func TestDecisionsMatchTheStoredLog(t *testing.T) {
+	f := newFixture(t)
+	f.report("boot-1")
+	for n := range 4 {
+		for _, query := range []string{"", "?host=linux-1", "?workloadKind=none", "?limit=2"} {
+			var got DecisionsResponse
+			f.call("op", http.MethodGet, "/v1/decisions"+query, "", http.StatusOK, &got)
+			want := map[string]int{"": n, "?host=linux-1": min(n, 3), "?workloadKind=none": 0, "?limit=2": min(n, 2)}[query]
+			if got.Decisions == nil || len(got.Decisions) != want {
+				t.Errorf("%q after %d requests: got %+v, want %d decisions", query, n, got.Decisions, want)
+			}
+		}
+		f.reserve(fmt.Sprintf("job-%d", n), "")
+	}
+	f.call("op", http.MethodGet, "/v1/decisions?limit=0", "", http.StatusBadRequest, nil)
+	if err := f.st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	f.call("op", http.MethodGet, "/v1/decisions", "", http.StatusInternalServerError, nil)
 }
 
 func TestWorkerlessLifecycles(t *testing.T) {

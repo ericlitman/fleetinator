@@ -40,7 +40,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
 | `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup |
 | `POST /v1/workers/{id}/force-release` | Frees a worker slot without host confirmation |
-| `POST /v1/pick` | Previews a placement and records nothing |
+| `POST /v1/pick` | Previews where a new request would go after every queued one, and records nothing |
 | `POST /v1/hosts/{host}/drain`, `/undrain` | Stops or allows new placements on a host |
 | `GET /v1/decisions?host=&workloadKind=&limit=` | Returns the placement audit log |
 
@@ -52,7 +52,7 @@ A reservation request looks like this:
 
 - `basePriority` is `1` (highest) to `5`. A queued request gains `--aging-rate` levels per second, one level per minute by default.
 - `idempotencyKey` returns the stored reservation on every replay, including `failed` and `overflowed` ones. Reusing a key with a different request returns HTTP `409`. Use a new key to try a failed request again.
-- `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
+- `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. Until then, `release` returns HTTP `409`. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
 - A host with `unknown` work keeps that capacity reserved and takes no new placements.
 
 ## Authentication and limits

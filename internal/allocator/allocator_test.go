@@ -62,7 +62,7 @@ func TestLowestPrioritySchedulesUnderContinuousHighestPriorityLoad(t *testing.T)
 			for _, j := range running {
 				host.Allocations = append(host.Allocations, j.allocation)
 			}
-			plan := Plan(pending, []scorer.Host{host}, now, agingRate)
+			plan, _ := Plan(pending, []scorer.Host{host}, now, agingRate)
 			pending = pending[:0]
 			for _, p := range plan {
 				if p.Decision.Outcome != scorer.OutcomePlaced {
@@ -91,24 +91,66 @@ func TestPlanOrderingAndHolds(t *testing.T) {
 		h.Allocations = []scorer.Allocation{{CPUCores: usedCores, SlotKind: "ci-linux", SlotIndex: 1}}
 		return h
 	}
+	busyHost := func(mutate func(h *scorer.Host)) *scorer.Host {
+		h := idleHost()
+		h.Config.CISlots = map[string]int{"ci-linux": 2}
+		h.Report.BootID = "boot-1"
+		mutate(&h)
+		return &h
+	}
+	needs := func(id string, priority int, resources scorer.ResourceVector) Request {
+		return Request{ID: id, BasePriority: priority, CreatedAt: now, Resources: resources}
+	}
 	for name, tc := range map[string]struct {
 		usedCores float64
 		pending   []Request
 		want      map[string]scorer.Outcome
 		order     []string
+		host      *scorer.Host
 	}{
 		"priority then age then ID": {0, []Request{request("c", 2, 0, 0, ""), request("b", 1, 0, 0, ""), request("a", 1, 0, 0, ""), request("old", 5, 50*time.Second, 0, "")},
-			map[string]scorer.Outcome{"old": scorer.OutcomePlaced, "a": scorer.OutcomePlaced, "b": scorer.OutcomePlaced, "c": scorer.OutcomeQueued}, []string{"old", "a", "b", "c"}},
+			map[string]scorer.Outcome{"old": scorer.OutcomePlaced, "a": scorer.OutcomePlaced, "b": scorer.OutcomePlaced, "c": scorer.OutcomeQueued}, []string{"old", "a", "b", "c"}, nil},
 		"smaller later request cannot skip a request waiting for the same capacity": {8, []Request{request("big", 1, 0, 12, ""), request("small", 5, 0, 1, "")},
-			map[string]scorer.Outcome{"big": scorer.OutcomeQueued, "small": scorer.OutcomeQueued}, []string{"big", "small"}},
+			map[string]scorer.Outcome{"big": scorer.OutcomeQueued, "small": scorer.OutcomeQueued}, []string{"big", "small"}, nil},
 		"a full slot kind does not block other work": {8, []Request{request("ci", 1, 0, 1, "ci-linux"), request("small", 5, 0, 1, "")},
-			map[string]scorer.Outcome{"ci": scorer.OutcomeQueued, "small": scorer.OutcomePlaced}, []string{"ci", "small"}},
+			map[string]scorer.Outcome{"ci": scorer.OutcomeQueued, "small": scorer.OutcomePlaced}, []string{"ci", "small"}, nil},
 		"an impossible request is rejected and blocks nothing": {8, []Request{request("huge", 1, 0, 17, ""), request("small", 5, 0, 1, "")},
-			map[string]scorer.Outcome{"huge": scorer.OutcomeRejected, "small": scorer.OutcomePlaced}, []string{"huge", "small"}},
+			map[string]scorer.Outcome{"huge": scorer.OutcomeRejected, "small": scorer.OutcomePlaced}, []string{"huge", "small"}, nil},
+		"grants in one pass keep observed external cpu": {0, []Request{request("a", 1, 0, 6, "ci-linux"), request("b", 2, 0, 6, "ci-linux")},
+			map[string]scorer.Outcome{"a": scorer.OutcomePlaced, "b": scorer.OutcomeQueued}, []string{"a", "b"},
+			busyHost(func(h *scorer.Host) { h.Report.CPUUsedPercent = ptr(50.0) })},
+		"grants in one pass consume sampled memory": {0, []Request{needs("a", 1, scorer.ResourceVector{MemGB: 12}), needs("b", 2, scorer.ResourceVector{MemGB: 12})},
+			map[string]scorer.Outcome{"a": scorer.OutcomePlaced, "b": scorer.OutcomeQueued}, []string{"a", "b"},
+			busyHost(func(h *scorer.Host) { h.Report.MemAvailGB = ptr(16.0) })},
+		"grants in one pass consume heavy-run slots": {0, []Request{request("a", 1, 0, 0, ""), request("b", 2, 0, 0, ""), request("c", 3, 0, 0, "")},
+			map[string]scorer.Outcome{"a": scorer.OutcomePlaced, "b": scorer.OutcomePlaced, "c": scorer.OutcomeQueued}, []string{"a", "b", "c"},
+			busyHost(func(h *scorer.Host) { h.Config.HeavyRunSlots = 2 })},
+		"grants in one pass consume simulators": {0, []Request{needs("a", 1, scorer.ResourceVector{NeedsSimulator: true}), needs("b", 2, scorer.ResourceVector{NeedsSimulator: true})},
+			map[string]scorer.Outcome{"a": scorer.OutcomePlaced, "b": scorer.OutcomeQueued}, []string{"a", "b"},
+			busyHost(func(h *scorer.Host) {
+				h.Config.OS = "darwin"
+				h.Report.Simlock = &telemetry.SimlockStatus{Running: 1, MaxRunning: 2}
+			})},
+		"a full slot kind does not hold cpu it also lacks": {0, []Request{request("ci", 1, 0, 8, "ci-linux"), request("small", 3, 0, 4, "")},
+			map[string]scorer.Outcome{"ci": scorer.OutcomeQueued, "small": scorer.OutcomePlaced}, []string{"ci", "small"},
+			busyHost(func(h *scorer.Host) {
+				h.Config.CISlots["ci-linux"] = 1
+				h.Allocations = []scorer.Allocation{{CPUCores: 10, SlotKind: "ci-linux", SlotIndex: 1}}
+			})},
+		"a retained request queues behind a hold": {8, []Request{request("big", 1, 0, 12, ""), needs("retained", 5, scorer.ResourceVector{CPUCores: 4, RetainedHost: "linux-1"})},
+			map[string]scorer.Outcome{"big": scorer.OutcomeQueued, "retained": scorer.OutcomeQueued}, []string{"big", "retained"}, nil},
+		"memory above the reported total holds nothing": {0, []Request{needs("huge", 1, scorer.ResourceVector{MemGB: 64}), needs("small", 5, scorer.ResourceVector{MemGB: 1})},
+			map[string]scorer.Outcome{"huge": scorer.OutcomeRejected, "small": scorer.OutcomePlaced}, []string{"huge", "small"},
+			busyHost(func(h *scorer.Host) { h.Report.MemTotalGB, h.Report.MemAvailGB = ptr(62.7), ptr(60.0) })},
 	} {
 		t.Run(name, func(t *testing.T) {
+			h := host(tc.usedCores)
+			if tc.host != nil {
+				h = *tc.host
+			}
 			var order []string
-			for _, p := range Plan(tc.pending, []scorer.Host{host(tc.usedCores)}, now, 0.1) {
+			plan, _ := Plan(tc.pending, []scorer.Host{h}, now, 0.1)
+			for _, p := range plan {
 				order = append(order, p.Request.ID)
 				if p.Decision.Outcome != tc.want[p.Request.ID] {
 					t.Errorf("%s: got %s (%s), want %s", p.Request.ID, p.Decision.Outcome, p.Decision.Reason, tc.want[p.Request.ID])

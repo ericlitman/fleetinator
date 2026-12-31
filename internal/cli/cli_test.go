@@ -5,10 +5,13 @@ package cli
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/ericlitman/fleetinator/internal/store"
 )
@@ -166,5 +169,45 @@ func TestDefaultPathsRequireHome(t *testing.T) {
 	}
 	if err := Run(ctx, []string{"hosts", "validate", "--file", "hosts.json"}, "v-test", &stdout, &stderr); err != nil {
 		t.Errorf("hosts validate with an explicit file: %v", err)
+	}
+}
+
+func TestOperatorTablesRenderServerData(t *testing.T) {
+	responses := map[string]string{
+		"/v1/status": `{"hosts":[{"config":{"host":"linux-1","os":"linux","heavyRunSlots":4},"freshness":"fresh",
+			"telemetry":{"heavySlots":[1,2]},"pressure":{"level":"\u001b]52;c;aGk=\u0007normal"},"shhwitch":{"state":"up\u009b31m\r\n\tdown"}}]}`,
+		"/v1/pick":      `{"outcome":"queued","candidates":[{"host":"linux-1","status":"unavailable","reason":"simlock error: \u001b[31mred\u007f"}]}`,
+		"/v1/decisions": `{"decisions":[{"workloadKind":"ci\u001b[2J","outcome":"queued","reason":"linux-1: \u001b[31mred"}]}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(responses[r.URL.Path]))
+	}))
+	defer srv.Close()
+	tokenFile := filepath.Join(t.TempDir(), "operator.token")
+	if err := os.WriteFile(tokenFile, []byte("operator-token"), 0600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	for _, tc := range []struct {
+		args  []string
+		lines int
+		want  []string
+	}{
+		{[]string{"status"}, 2, []string{"0+2/4", " ]52;c;aGk= normal", "up 31m   down"}},
+		{[]string{"pick", "--workload", "ci"}, 4, []string{"simlock error:  [31mred "}},
+		{[]string{"decisions"}, 2, []string{"ci [2J", "linux-1:  [31mred"}},
+	} {
+		var stdout, stderr bytes.Buffer
+		if err := Run(context.Background(), append(tc.args, "--server", srv.URL, "--token-file", tokenFile), "v-test", &stdout, &stderr); err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		out := stdout.String()
+		if strings.ContainsFunc(strings.ReplaceAll(out, "\n", ""), unicode.IsControl) || strings.Count(out, "\n") != tc.lines {
+			t.Errorf("%v: expected %d lines without control characters, got %q", tc.args, tc.lines, out)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v: expected %q in %q", tc.args, want, out)
+			}
+		}
 	}
 }

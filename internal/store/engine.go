@@ -144,21 +144,31 @@ type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func queryAll[T any](ctx context.Context, q querier, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+func queryEach[T any](ctx context.Context, q querier, scan func(*sql.Rows) (T, error), each func(T) error, query string, args ...any) error {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = rows.Close() }()
-	out := []T{}
 	for rows.Next() {
 		v, err := scan(rows)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, v)
+		if err := each(v); err != nil {
+			return err
+		}
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+func queryAll[T any](ctx context.Context, q querier, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+	out := []T{}
+	err := queryEach(ctx, q, scan, func(v T) error {
+		out = append(out, v)
+		return nil
+	}, query, args...)
+	return out, err
 }
 
 func scanString(rows *sql.Rows) (s string, err error) {
@@ -271,10 +281,24 @@ func scanPending(rows *sql.Rows) (pendingReservation, error) {
 	return p, nil
 }
 
-func dispatch(ctx context.Context, tx *sql.Tx, now time.Time, fleet Fleet, agingRate float64) error {
-	pending, err := queryAll(ctx, tx, scanPending, `SELECT id, request_hash, created_at FROM reservations WHERE state = 'pending'`)
+func readPending(ctx context.Context, q querier) ([]allocator.Request, map[string]Lifecycle, error) {
+	pending, err := queryAll(ctx, q, scanPending, `SELECT id, request_hash, created_at FROM reservations WHERE state = 'pending'`)
 	if err != nil {
-		return fmt.Errorf("read pending reservations: %w", err)
+		return nil, nil, fmt.Errorf("read pending reservations: %w", err)
+	}
+	requests := make([]allocator.Request, len(pending))
+	lifecycles := make(map[string]Lifecycle, len(pending))
+	for i, p := range pending {
+		requests[i] = p.Request
+		lifecycles[p.ID] = p.lifecycle
+	}
+	return requests, lifecycles, nil
+}
+
+func dispatch(ctx context.Context, tx *sql.Tx, now time.Time, fleet Fleet, agingRate float64) error {
+	pending, lifecycles, err := readPending(ctx, tx)
+	if err != nil {
+		return err
 	}
 	if len(pending) == 0 {
 		return nil
@@ -289,13 +313,8 @@ func dispatch(ctx context.Context, tx *sql.Tx, now time.Time, fleet Fleet, aging
 			bootIDs[h.Config.Host] = h.Report.BootID
 		}
 	}
-	requests := make([]allocator.Request, len(pending))
-	lifecycles := make(map[string]Lifecycle, len(pending))
-	for i, p := range pending {
-		requests[i] = p.Request
-		lifecycles[p.ID] = p.lifecycle
-	}
-	for _, p := range allocator.Plan(requests, hosts, now, agingRate) {
+	plan, _ := allocator.Plan(pending, hosts, now, agingRate)
+	for _, p := range plan {
 		if err := persist(ctx, tx, p, lifecycles[p.Request.ID], bootIDs[p.Decision.Host], now); err != nil {
 			return fmt.Errorf("persist decision for %s: %w", p.Request.ID, err)
 		}
@@ -387,6 +406,12 @@ func occupiedFleet(ctx context.Context, q querier, fleet Fleet) ([]scorer.Host, 
 	for i := range hosts {
 		o := occupancy[hosts[i].Config.Host]
 		hosts[i].Drained, hosts[i].Allocations = o.Drained, o.Allocations
+		if hosts[i].Report == nil {
+			continue
+		}
+		for j := range o.Allocations {
+			o.Allocations[j].PendingSample = o.Allocations[j].GrantedAt.After(hosts[i].Report.SampledAt)
+		}
 	}
 	return hosts, nil
 }
@@ -397,9 +422,13 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 		scorer.Allocation
 	}
 	allocations, err := queryAll(ctx, q, func(rows *sql.Rows) (a hostAllocation, err error) {
-		return a, rows.Scan(&a.host, &a.LeaseID, &a.WorktreePath, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.Unknown)
-	}, `SELECT host, lease_id, worktree_path, slot_kind, slot_index, cpu_cores, mem_gb, state = 'unknown'
-		FROM reservations WHERE state IN ('granted', 'active', 'unknown')`)
+		var grantedAt int64
+		err = rows.Scan(&a.host, &a.LeaseID, &a.WorktreePath, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt)
+		a.GrantedAt = fromNanos(grantedAt)
+		return a, err
+	}, `SELECT r.host, r.lease_id, r.worktree_path, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at
+		FROM reservations r JOIN assignments a ON a.reservation_id = r.id
+		WHERE r.state IN ('granted', 'active', 'unknown')`)
 	if err != nil {
 		return nil, fmt.Errorf("read allocations: %w", err)
 	}
@@ -425,13 +454,22 @@ func (s *Store) Occupancy(ctx context.Context) (map[string]HostOccupancy, error)
 	return readOccupancy(ctx, s.db)
 }
 
-// Preview scores the request against the live fleet without recording anything.
-func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, fleet Fleet) (scorer.Decision, error) {
-	hosts, err := occupiedFleet(ctx, s.db, fleet)
-	if err != nil {
-		return scorer.Decision{}, err
-	}
-	return scorer.Pick(req, hosts), nil
+// Preview scores the request against the live fleet, after every pending reservation, without recording anything.
+func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now time.Time, fleet Fleet, agingRate float64) (d scorer.Decision, err error) {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		pending, _, err := readPending(ctx, tx)
+		if err != nil {
+			return err
+		}
+		hosts, err := occupiedFleet(ctx, tx, fleet)
+		if err != nil {
+			return err
+		}
+		_, hosts = allocator.Plan(pending, hosts, now, agingRate)
+		d = scorer.Pick(req, hosts)
+		return nil
+	})
+	return d, err
 }
 
 func (s *Store) Reservation(ctx context.Context, id string) (Reservation, error) {
@@ -510,13 +548,16 @@ func (s *Store) Heartbeat(ctx context.Context, assignmentID string, now time.Tim
 	})
 }
 
-// ReleaseAssignment releases a workerless assignment. A worker-backed assignment keeps its slot and its worker starts draining.
+// ReleaseAssignment releases a workerless assignment. A worker-backed assignment keeps its slot and its worker starts draining, unless the assignment is unknown.
 func (s *Store) ReleaseAssignment(ctx context.Context, assignmentID string, now time.Time) (Reservation, error) {
 	return s.updateAssignment(ctx, assignmentID, func(tx *sql.Tx, a assignment) error {
 		if a.state != StateActive && a.state != StateUnknown {
 			return nil
 		}
 		if a.lifecycle == LifecycleWorkerBacked {
+			if a.state == StateUnknown {
+				return fmt.Errorf("%w: assignment is unknown; only confirm-exit, a host reboot or force-release frees its worker", ErrConflict)
+			}
 			_, err := tx.ExecContext(ctx, `UPDATE workers SET state = 'draining', updated_at = ?
 				WHERE reservation_id = ? AND state IN ('starting', 'running')`, now.UnixNano(), a.reservationID)
 			return err
@@ -589,11 +630,12 @@ func (s *Store) ForceRelease(ctx context.Context, workerID, reason string, now t
 }
 
 // ReleasePreBoot releases every worker that a host started before the boot it now reports.
-func (s *Store) ReleasePreBoot(ctx context.Context, host, bootID string, now time.Time) (released int, err error) {
-	if bootID == "" {
-		return 0, nil
-	}
+func (s *Store) ReleasePreBoot(ctx context.Context, host string, currentBootID func() string, now time.Time) (released int, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		bootID := currentBootID()
+		if bootID == "" {
+			return nil
+		}
 		workers, err := queryAll(ctx, tx, scanString, `SELECT id FROM workers
 			WHERE host = ? AND boot_id <> ? AND state IN ('starting', 'running', 'draining', 'unknown')`, host, bootID)
 		if err != nil {
@@ -642,8 +684,8 @@ func (s *Store) MarkSilent(ctx context.Context, now time.Time, hostLastSeen func
 				if !seen.IsZero() {
 					lastSeen = seen.UnixNano()
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE workers SET state = ?, last_heartbeat_at = MAX(last_heartbeat_at, ?), updated_at = ?
-					WHERE reservation_id = ?`, WorkerUnknown, lastSeen, ts, l.reservationID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE workers SET state = CASE state WHEN 'draining' THEN state ELSE 'unknown' END,
+					last_heartbeat_at = MAX(last_heartbeat_at, ?), updated_at = ? WHERE reservation_id = ?`, lastSeen, ts, l.reservationID); err != nil {
 					return err
 				}
 			}
@@ -678,11 +720,25 @@ type DecisionFilter struct {
 }
 
 func (s *Store) Decisions(ctx context.Context, f DecisionFilter) ([]DecisionRecord, error) {
+	out := []DecisionRecord{}
+	err := s.EachDecision(ctx, f, func(d DecisionRecord) error {
+		out = append(out, d)
+		return nil
+	})
+	return out, err
+}
+
+// EachDecision calls each for every matching record, newest first, on a read-only WAL connection.
+func (s *Store) EachDecision(ctx context.Context, f DecisionFilter, each func(DecisionRecord) error) error {
 	limit := -1
 	if f.Limit > 0 {
 		limit = f.Limit
 	}
-	return queryAll(ctx, s.db, func(rows *sql.Rows) (DecisionRecord, error) {
+	q := s.ro
+	if q == nil {
+		q = s.db
+	}
+	return queryEach(ctx, q, func(rows *sql.Rows) (DecisionRecord, error) {
 		var (
 			d          DecisionRecord
 			candidates string
@@ -691,7 +747,7 @@ func (s *Store) Decisions(ctx context.Context, f DecisionFilter) ([]DecisionReco
 		err := rows.Scan(&d.ID, &d.ReservationID, &d.WorkloadKind, &d.SelectedHost, &d.Outcome, &d.EffectivePriority, &d.Score, &candidates, &d.Reason, &createdAt)
 		d.Candidates, d.CreatedAt = json.RawMessage(candidates), fromNanos(createdAt)
 		return d, err
-	}, `SELECT id, reservation_id, workload_kind, selected_host, outcome, effective_priority, score, candidates_json, reason, created_at
+	}, each, `SELECT id, reservation_id, workload_kind, selected_host, outcome, effective_priority, score, candidates_json, reason, created_at
 		FROM placement_decisions
 		WHERE (?1 = '' OR selected_host = ?1) AND (?2 = '' OR workload_kind = ?2)
 		ORDER BY id DESC LIMIT ?3`, f.Host, f.WorkloadKind, limit)

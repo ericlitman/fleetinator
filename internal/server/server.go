@@ -150,14 +150,14 @@ type StatusResponse struct {
 	Hosts       []HostStatus               `json:"hosts"`
 }
 
-func (s *Server) authorized(r *http.Request, tokenKey string) bool {
+func (c liveConfig) authorized(r *http.Request, tokenKey string) bool {
 	presented, ok := auth.BearerToken(r)
-	return ok && auth.ConstantTimeEqual(presented, s.config().tokens[tokenKey])
+	return ok && auth.ConstantTimeEqual(presented, c.tokens[tokenKey])
 }
 
 func (s *Server) operator(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorized(r, OperatorTokenKey) {
+		if !s.config().authorized(r, OperatorTokenKey) {
 			writeUnauthorized(w)
 			return
 		}
@@ -239,7 +239,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	host := r.PathValue("host")
-	if _, known := s.config().reg.Host(host); !known || !s.authorized(r, host) {
+	cfg := s.config()
+	if _, known := cfg.reg.Host(host); !known || !cfg.authorized(r, host) {
 		writeUnauthorized(w)
 		return
 	}
@@ -260,8 +261,16 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cache.Put(*report)
-	released, err := s.store.ReleasePreBoot(r.Context(), host, report.BootID, s.cfg.Now())
+	if !s.cache.Put(*report) {
+		s.cfg.Logger.Warn("ignored telemetry sampled before the cached report", "host", host, "sampledAt", report.SampledAt)
+		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "host": host, "stale": true})
+		return
+	}
+	currentBootID := func() string {
+		rec, _ := s.cache.Get(host)
+		return rec.Report.BootID
+	}
+	released, err := s.store.ReleasePreBoot(r.Context(), host, currentBootID, s.cfg.Now())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
