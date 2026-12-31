@@ -16,6 +16,9 @@ import (
 func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
 	hostsPath := filepath.Join(dir, "hosts.json")
 	raw := `{
   "version": 1,
@@ -81,14 +84,22 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 		{"service", "agent", "status"},
 		{"server"},
 		{"agent", "--server", "https://x11.example.test:8325"},
+		{"agent", "foo", "--server", "https://user:topsecret@example.test"},
 		{"status"},
 		{"status", "--token-file", "operator.token", "extra"},
 		{"backup", "--db", dbPath, "--out", filepath.Join(dir, "unused.db"), "extra"},
 		{"backup", "--db", dbPath, "--out", backupPath},
 		{"hosts", "validate", "--file", hostsPath, "extra"},
 	} {
-		if err := Run(ctx, cmd, "v-test", &stdout, &stderr); err == nil {
+		stdout.Reset()
+		stderr.Reset()
+		err := Run(ctx, cmd, "v-test", &stdout, &stderr)
+		if err == nil {
 			t.Errorf("expected %v to be rejected", cmd)
+			continue
+		}
+		if strings.Contains(err.Error()+stdout.String()+stderr.String(), "topsecret") {
+			t.Errorf("expected %v to be rejected without printing credentials, got %v", cmd, err)
 		}
 	}
 

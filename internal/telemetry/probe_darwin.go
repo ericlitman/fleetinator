@@ -71,7 +71,7 @@ func readDarwinAvailMem(ctx context.Context) (uint64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	var freePages, inactivePages, speculativePages, purgeablePages uint64
+	var freePages, inactivePages, speculativePages uint64
 	for _, line := range strings.Split(text, "\n") {
 		k, v, ok := strings.Cut(line, ":")
 		if !ok {
@@ -88,11 +88,9 @@ func readDarwinAvailMem(ctx context.Context) (uint64, bool) {
 			inactivePages = n
 		case "Pages speculative":
 			speculativePages = n
-		case "Pages purgeable":
-			purgeablePages = n
 		}
 	}
-	avail := (freePages + inactivePages + speculativePages + purgeablePages) * pageSize
+	avail := (freePages + inactivePages + speculativePages) * pageSize
 	return avail, avail > 0
 }
 

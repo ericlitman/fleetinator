@@ -11,6 +11,15 @@ import (
 	"testing"
 )
 
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	return dir
+}
+
 func openStore(t *testing.T, path string) *Store {
 	t.Helper()
 	st, err := Open(context.Background(), path)
@@ -56,7 +65,7 @@ func requireMode(t *testing.T, path string, want os.FileMode) os.FileInfo {
 
 func TestBackupRestoresExactRows(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	dbPath := filepath.Join(dir, "state?a#b%41", "fleetinator.db")
 	st := openStore(t, dbPath)
 
@@ -86,7 +95,7 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	requireMode(t, dbPath+"-shm", 0600)
 
 	backupDir := filepath.Join(dir, "backups")
-	if err := os.Mkdir(backupDir, 0755); err != nil {
+	if err := os.Mkdir(backupDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	backupPath := filepath.Join(backupDir, "fleet?1.db")
@@ -122,9 +131,12 @@ func TestBackupRestoresExactRows(t *testing.T) {
 
 func TestBackupRejectsUnsafeDestinations(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	dbPath := filepath.Join(dir, "fleetinator.db")
 	st := openStore(t, dbPath)
+	if _, err := st.db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
 
 	for _, name := range []string{"existing.db", "wal.db-wal", "shm.db-shm", "journal.db-journal"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600); err != nil {
@@ -133,6 +145,14 @@ func TestBackupRejectsUnsafeDestinations(t *testing.T) {
 	}
 	if err := os.Symlink(filepath.Join(dir, "absent.db"), filepath.Join(dir, "link.db")); err != nil {
 		t.Fatalf("symlink: %v", err)
+	}
+	for name, mode := range map[string]os.FileMode{"readable": 0755, "writable": 0777} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(filepath.Join(dir, name), mode); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
 	}
 	before, err := os.ReadDir(dir)
 	if err != nil {
@@ -151,6 +171,8 @@ func TestBackupRejectsUnsafeDestinations(t *testing.T) {
 		filepath.Join(dir, "new.db-shm"),
 		filepath.Join(dir, "new.db-journal"),
 		filepath.Join(dir, "missing", "new.db"),
+		filepath.Join(dir, "readable", "new.db"),
+		filepath.Join(dir, "writable", "new.db"),
 		"",
 		dir + "/",
 		dir + "/.",
@@ -172,7 +194,7 @@ func TestBackupRejectsUnsafeDestinations(t *testing.T) {
 
 func TestPathsResolveSymlinkParentLikeTheKernel(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	if err := os.MkdirAll(filepath.Join(dir, "real", "nested"), 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -201,10 +223,19 @@ func TestPathsResolveSymlinkParentLikeTheKernel(t *testing.T) {
 
 func TestOpenRejectsUnsafeFiles(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	path := func(name string) string { return filepath.Join(dir, name) }
 
-	for _, name := range []string{"valid.db", "linked.db", "sidecar.db"} {
+	for _, name := range []string{"readable", "writable"} {
+		if err := os.Mkdir(path(name), 0700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	for _, name := range []string{
+		"valid.db", "linked.db", "versioned.db",
+		"wal.db", "shm.db", "journal.db", "linked-wal.db", "linked-shm.db", "linked-journal.db",
+		"readable/fleet.db", "writable/fleet.db",
+	} {
 		st, err := Open(ctx, path(name))
 		if err != nil {
 			t.Fatalf("Open %s: %v", name, err)
@@ -222,14 +253,36 @@ func TestOpenRejectsUnsafeFiles(t *testing.T) {
 	if err := os.Symlink(path("valid.db"), path("symlink.db")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	if err := os.Symlink(path("valid.db"), path("sidecar.db-wal")); err != nil {
-		t.Fatalf("symlink sidecar: %v", err)
+	for _, suffix := range sidecarSuffixes {
+		name := suffix[1:]
+		if err := os.Symlink(path("valid.db"), path(name+".db"+suffix)); err != nil {
+			t.Fatalf("symlink sidecar: %v", err)
+		}
+		if err := os.WriteFile(path("linked-"+name+".target"), []byte("keep"), 0600); err != nil {
+			t.Fatalf("write sidecar target: %v", err)
+		}
+		if err := os.Link(path("linked-"+name+".target"), path("linked-"+name+".db"+suffix)); err != nil {
+			t.Fatalf("link sidecar: %v", err)
+		}
+		if err := os.WriteFile(path("new"+name+".db"+suffix), []byte("keep"), 0600); err != nil {
+			t.Fatalf("write unrelated sidecar: %v", err)
+		}
+	}
+	for name, mode := range map[string]os.FileMode{"readable": 0755, "writable": 0777} {
+		if err := os.Chmod(path(name), mode); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
 	}
 	if err := os.Mkdir(path("dir.db"), 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	for _, name := range []string{"missing.db", "empty.db", "linked.db", "symlink.db", "dir.db"} {
+	unsafe := []string{
+		"linked.db", "symlink.db", "dir.db",
+		"wal.db", "shm.db", "journal.db", "linked-wal.db", "linked-shm.db", "linked-journal.db",
+		"readable/fleet.db", "writable/fleet.db",
+	}
+	for _, name := range append([]string{"missing.db", "empty.db"}, unsafe...) {
 		if st, err := OpenExisting(ctx, path(name)); err == nil {
 			_ = st.Close()
 			t.Errorf("expected OpenExisting to reject %s", name)
@@ -238,10 +291,37 @@ func TestOpenRejectsUnsafeFiles(t *testing.T) {
 	if _, err := os.Lstat(path("missing.db")); !os.IsNotExist(err) {
 		t.Errorf("expected OpenExisting not to create missing.db, err=%v", err)
 	}
-	for _, name := range []string{"linked.db", "symlink.db", "sidecar.db", "dir.db"} {
+	for _, name := range append([]string{
+		"newwal.db", "newshm.db", "newjournal.db",
+		"new.db-wal", "new.db-WAL", "new.db-shm", "new.db-journal",
+	}, unsafe...) {
 		if st, err := Open(ctx, path(name)); err == nil {
 			_ = st.Close()
 			t.Errorf("expected Open to reject %s", name)
 		}
+	}
+	for _, suffix := range sidecarSuffixes {
+		db := path("new" + suffix[1:] + ".db")
+		if raw, err := os.ReadFile(db + suffix); err != nil || string(raw) != "keep" {
+			t.Errorf("expected the unrelated %s to be unchanged, got %q err=%v", suffix, raw, err)
+		}
+		if _, err := os.Lstat(db); !os.IsNotExist(err) {
+			t.Errorf("expected Open not to leave %s, err=%v", db, err)
+		}
+	}
+
+	versioned, err := OpenExisting(ctx, path("versioned.db"))
+	if err != nil {
+		t.Fatalf("OpenExisting versioned.db: %v", err)
+	}
+	if _, err := versioned.db.Exec(`PRAGMA user_version=57`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	if err := versioned.Close(); err != nil {
+		t.Fatalf("Close versioned.db: %v", err)
+	}
+	var version int
+	if err := openStore(t, path("versioned.db")).db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 57 {
+		t.Errorf("expected Open to keep user_version 57, got %d err=%v", version, err)
 	}
 }

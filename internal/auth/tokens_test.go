@@ -35,6 +35,23 @@ func TestLoadHostTokensValidationAndSymlinkRejection(t *testing.T) {
 		t.Fatal("expected null tokens JSON to fail")
 	}
 
+	for raw, wantHosts := range map[string]string{
+		`{"operator":"dup-secret","mac-1":"other","linux-1":"dup-secret"}`: `"linux-1" and "operator"`,
+		`{"linux-1":"dup-secret","mac-1":"dup-secret","operator":"other"}`: `"linux-1" and "mac-1"`,
+	} {
+		dupPath := filepath.Join(dir, "duplicate.json")
+		if err := os.WriteFile(dupPath, []byte(raw), 0600); err != nil {
+			t.Fatalf("write duplicate: %v", err)
+		}
+		_, err := LoadHostTokens(dupPath)
+		if err == nil {
+			t.Fatalf("expected a token shared by %s to be rejected", wantHosts)
+		}
+		if !strings.Contains(err.Error(), wantHosts) || strings.Contains(err.Error(), "dup-secret") {
+			t.Fatalf("expected an error naming %s without the token, got %v", wantHosts, err)
+		}
+	}
+
 	target := filepath.Join(dir, "real.tok")
 	if err := os.WriteFile(target, []byte("secret-value\n"), 0600); err != nil {
 		t.Fatalf("write target: %v", err)

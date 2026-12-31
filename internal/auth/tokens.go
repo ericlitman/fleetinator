@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -116,13 +118,19 @@ func LoadHostTokens(path string) (map[string]string, error) {
 	if tokens == nil {
 		return nil, errors.New("tokens file must be a JSON object")
 	}
-	for host, tok := range tokens {
+	seen := make(map[string]string, len(tokens))
+	for _, host := range slices.Sorted(maps.Keys(tokens)) {
+		tok := tokens[host]
 		if strings.TrimSpace(host) == "" || strings.TrimSpace(tok) == "" {
 			return nil, errors.New("tokens file contains empty host or token")
 		}
 		if tok != strings.TrimSpace(tok) || strings.ContainsAny(tok, "\r\n") {
 			return nil, fmt.Errorf("tokens file contains invalid whitespace for host %q", host)
 		}
+		if other, ok := seen[tok]; ok {
+			return nil, fmt.Errorf("tokens file uses the same token for %q and %q", other, host)
+		}
+		seen[tok] = host
 	}
 	return tokens, nil
 }

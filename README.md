@@ -108,7 +108,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fleetinator-agent.plist
 
 `fleetinator backup` works while the server runs. It verifies every backup before publishing it. The destination directory must exist, and the destination file must not.
 
-To restore a backup:
+`server` and `backup` require the directory of `--db` and the directory of `--out` to be owned by the user that runs `fleetinator`, with mode `0700`. `server` creates a missing `--db` directory with mode `0700`.
+
+To restore a backup, run these steps in one shell:
 
 1. Stop the server.
 
@@ -116,20 +118,42 @@ To restore a backup:
    systemctl --user stop fleetinator-server
    ```
 
-2. Remove the old sidecar files. SQLite would otherwise apply them to the restored database.
+2. Set `BACKUP` to the backup file and `DB` to the database that the server uses. If the server runs with `--db`, set `DB` to the absolute path of that file. Otherwise, use the default path, with the `XDG_STATE_HOME` value of the server:
 
    ```sh
-   rm -f ~/.local/state/fleetinator/fleetinator.db-wal ~/.local/state/fleetinator/fleetinator.db-shm ~/.local/state/fleetinator/fleetinator.db-journal
+   BACKUP=/path/to/backup.db
+   case "$XDG_STATE_HOME" in
+     /*) DB="$XDG_STATE_HOME/fleetinator/fleetinator.db" ;;
+     *) DB="$HOME/.local/state/fleetinator/fleetinator.db" ;;
+   esac
    ```
 
-3. Copy the backup into place.
+3. Stage the backup next to the database, move the old database and its sidecar files into a recovery directory, then move the staged backup into place. SQLite would otherwise apply the old sidecar files to the restored database.
 
    ```sh
-   install -m 600 <backup.db> ~/.local/state/fleetinator/fleetinator.db
+   STAGE_DIR="$(mktemp -d "$(dirname "$DB")/.restore-XXXXXX")" &&
+     install -m 600 -- "$BACKUP" "$STAGE_DIR/fleetinator.db" &&
+     PRE_DIR="$(mktemp -d "$(dirname "$DB")/.pre-restore-XXXXXX")" &&
+     (
+       for file in "$DB" "$DB-wal" "$DB-shm" "$DB-journal"; do
+         [ ! -e "$file" ] || mv -- "$file" "$PRE_DIR/" || exit 1
+       done
+     ) &&
+     mv -- "$STAGE_DIR/fleetinator.db" "$DB" &&
+     rmdir -- "$STAGE_DIR"
    ```
 
-4. Start the server.
+   If this step prints an error, do not continue. After a failed copy, the database and its sidecar files are unchanged. After a failed move, `$PRE_DIR` holds the files that were moved.
+
+4. Start the server and check its health.
 
    ```sh
    systemctl --user start fleetinator-server
+   curl -sf --retry 5 --retry-connrefused http://127.0.0.1:8325/health
+   ```
+
+5. Only after the health check succeeds, remove the recovery directory. Until then, `$PRE_DIR` holds the old database.
+
+   ```sh
+   rm -r -- "$PRE_DIR"
    ```
