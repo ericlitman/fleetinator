@@ -249,7 +249,7 @@ func impossibleReason(req ResourceVector, h Host) string {
 		return fmt.Sprintf("simUser is %q, request requires %q", cfg.SimUser, req.SimUser)
 	case req.NeedsSimulator && cfg.OS != "darwin":
 		return "simulators require macOS"
-	case req.SlotKind != "" && cfg.CISlots[req.SlotKind] == 0:
+	case req.RetainedHost == "" && req.SlotKind != "" && cfg.CISlots[req.SlotKind] == 0:
 		return fmt.Sprintf("no %s slots configured", req.SlotKind)
 	case req.CPUCores > float64(cfg.TotalCPUCores):
 		return fmt.Sprintf("request needs %g cores, host has %d", req.CPUCores, cfg.TotalCPUCores)
@@ -309,7 +309,7 @@ func unhealthyReason(req ResourceVector, h Host) string {
 
 func diskReason(req ResourceVector, h Host) string {
 	floor := defaultDiskFloorGB
-	if h.Config.HeavyRunMinFreeGB != nil {
+	if h.Config.HeavyRunMinFreeGB != nil && *h.Config.HeavyRunMinFreeGB > floor {
 		floor = *h.Config.HeavyRunMinFreeGB
 	}
 	if len(h.Report.Disks) == 0 {

@@ -29,6 +29,7 @@ type HostReport struct {
 	Pressure         *PressureSnapshot `json:"pressure,omitempty"`
 	Simlock          *SimlockStatus    `json:"simlock,omitempty"`
 	SimlockError     string            `json:"simlockError,omitempty"`
+	ProbeErrors      map[string]string `json:"probeErrors,omitempty"`
 }
 
 type SlotHolder struct {
