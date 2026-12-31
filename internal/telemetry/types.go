@@ -1,0 +1,61 @@
+package telemetry
+
+import "time"
+
+type DiskVolume struct {
+	Path    string  `json:"path"`
+	FreeGB  float64 `json:"freeGb"`
+	TotalGB float64 `json:"totalGb"`
+}
+
+type HostReport struct {
+	Host           string       `json:"host"`
+	OS             string       `json:"os"`
+	Arch           string       `json:"arch"`
+	BootID         string       `json:"bootId"`
+	SampledAt      time.Time    `json:"sampledAt"`
+	CPUCores       int          `json:"cpuCores"`
+	CPUUsedPercent *float64     `json:"cpuUsedPercent,omitempty"`
+	Load1          float64      `json:"load1"`
+	Load5          float64      `json:"load5"`
+	Load15         float64      `json:"load15"`
+	MemTotalGB     *float64     `json:"memTotalGb,omitempty"`
+	MemAvailGB     *float64     `json:"memAvailGb,omitempty"`
+	MemAvailRatio  *float64     `json:"memAvailRatio,omitempty"`
+	Disks          []DiskVolume `json:"disks"`
+	HeavySlots     []int        `json:"heavySlots,omitempty"`
+	HeavySlotError string       `json:"heavySlotError,omitempty"`
+}
+
+type Freshness string
+
+const (
+	FreshnessFresh   Freshness = "fresh"
+	FreshnessStale   Freshness = "stale"
+	FreshnessSilent  Freshness = "silent"
+	FreshnessMissing Freshness = "missing"
+)
+
+type CachedReport struct {
+	Report     HostReport `json:"report"`
+	ReceivedAt time.Time  `json:"receivedAt"`
+}
+
+type ShhwitchPoolAccount struct {
+	InstanceID string `json:"instanceId"`
+	Reason     string `json:"reason,omitempty"`
+	Metered    bool   `json:"metered,omitempty"`
+}
+
+type ShhwitchHostHealth struct {
+	State       string                           `json:"state"`
+	LastFrameAt time.Time                        `json:"lastFrameAt,omitzero"`
+	Pools       map[string][]ShhwitchPoolAccount `json:"pools,omitempty"`
+}
+
+type ShhwitchSnapshot struct {
+	Reachable bool                          `json:"reachable"`
+	PolledAt  time.Time                     `json:"polledAt,omitzero"`
+	Error     string                        `json:"error,omitempty"`
+	Hosts     map[string]ShhwitchHostHealth `json:"hosts,omitempty"`
+}
