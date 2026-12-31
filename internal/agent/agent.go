@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +25,6 @@ type Config struct {
 	Host       string
 	ServerURL  string
 	Token      string
-	AgentToken string
 	ListenAddr string
 	Interval   time.Duration
 	T3URL      string
@@ -37,6 +35,7 @@ type Config struct {
 
 type Agent struct {
 	cfg       Config
+	endpoint  string
 	collector *telemetry.Collector
 	client    *http.Client
 	log       *slog.Logger
@@ -59,18 +58,31 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 	if cfg.Interval <= 0 {
-		cfg.Interval = DefaultInterval
+		return nil, errors.New("agent interval must be > 0")
 	}
+	endpoint, err := auth.BuildEndpointURL(cfg.ServerURL, "v1", "telemetry", cfg.Host)
+	if err != nil {
+		return nil, err
+	}
+	var client *http.Client
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 4 * time.Second}
+		client = &http.Client{
+			Timeout:       4 * time.Second,
+			CheckRedirect: auth.DisallowRedirects,
+		}
+	} else {
+		copied := *cfg.HTTPClient
+		copied.CheckRedirect = auth.DisallowRedirects
+		client = &copied
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	a := &Agent{
-		cfg:    cfg,
-		client: cfg.HTTPClient,
-		log:    cfg.Logger,
+		cfg:      cfg,
+		endpoint: endpoint,
+		client:   client,
+		log:      cfg.Logger,
 	}
 	a.collector = &telemetry.Collector{
 		Host:          cfg.Host,
@@ -96,21 +108,23 @@ func (a *Agent) SetWorkers(workers []telemetry.WorkerHeartbeat) {
 	copy(a.workers, workers)
 }
 
-func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
+func (a *Agent) collectAndRecord(ctx context.Context) telemetry.HostReport {
 	rep := a.collector.Collect(ctx)
 	a.mu.Lock()
 	repCopy := rep
 	a.lastRep = &repCopy
 	a.mu.Unlock()
+	return rep
+}
 
+func (a *Agent) postReport(ctx context.Context, rep telemetry.HostReport) error {
 	payload, err := json.Marshal(rep)
 	if err != nil {
-		return rep, fmt.Errorf("marshal telemetry: %w", err)
+		return fmt.Errorf("marshal telemetry: %w", err)
 	}
-	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/v1/telemetry/" + url.PathEscape(a.cfg.Host)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return rep, errors.New(auth.SanitizeError(err))
+		return errors.New(auth.SanitizeError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if a.cfg.Token != "" {
@@ -118,14 +132,19 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return rep, errors.New(auth.SanitizeError(err))
+		return errors.New(auth.SanitizeError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return rep, fmt.Errorf("telemetry POST %s returned %d: %s", auth.RedactURL(endpoint), resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("telemetry POST %s returned %d: %s", auth.RedactURL(a.endpoint), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return rep, nil
+	return nil
+}
+
+func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
+	rep := a.collectAndRecord(ctx)
+	return rep, a.postReport(ctx, rep)
 }
 
 func (a *Agent) Handler() http.Handler {
@@ -137,13 +156,9 @@ func (a *Agent) Handler() http.Handler {
 
 func (a *Agent) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		expected := a.cfg.AgentToken
-		if expected == "" {
-			expected = a.cfg.Token
-		}
-		if expected != "" {
+		if a.cfg.Token != "" {
 			presented, ok := auth.BearerToken(r)
-			if !ok || !auth.ConstantTimeEqual(presented, expected) {
+			if !ok || !auth.ConstantTimeEqual(presented, a.cfg.Token) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}
@@ -177,9 +192,13 @@ func (a *Agent) handleWorkers(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	errCh := make(chan error, 1)
+	var httpSrv *http.Server
 	if a.cfg.ListenAddr != "" {
-		httpSrv := &http.Server{
+		httpSrv = &http.Server{
 			Addr:              a.cfg.ListenAddr,
 			Handler:           a.Handler(),
 			ReadHeaderTimeout: 5 * time.Second,
@@ -193,35 +212,76 @@ func (a *Agent) Run(ctx context.Context) error {
 				errCh <- err
 			}
 		}()
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = httpSrv.Shutdown(shutdownCtx)
-		}()
 	}
 
-	sendTick := func(label string) {
-		tickCtx, cancel := context.WithTimeout(ctx, a.cfg.Interval)
-		defer cancel()
-		if _, err := a.SendOnce(tickCtx); err != nil {
-			a.log.Warn(label, "host", a.cfg.Host, "err", err)
+	latestCh := make(chan telemetry.HostReport, 1)
+	enqueueLatest := func(rep telemetry.HostReport) {
+		for {
+			select {
+			case latestCh <- rep:
+				return
+			default:
+				select {
+				case <-latestCh:
+				default:
+				}
+			}
 		}
 	}
 
-	sendTick("initial telemetry push failed")
-	ticker := time.NewTicker(a.cfg.Interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-errCh:
-			return err
-		case <-ticker.C:
-			sendTick("telemetry push failed")
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		first := true
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case rep := <-latestCh:
+				if err := a.postReport(runCtx, rep); err != nil && runCtx.Err() == nil {
+					label := "telemetry push failed"
+					if first {
+						label = "initial telemetry push failed"
+					}
+					a.log.Warn(label, "host", a.cfg.Host, "err", err)
+				}
+				first = false
+			}
 		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		enqueueLatest(a.collectAndRecord(runCtx))
+		ticker := time.NewTicker(a.cfg.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				enqueueLatest(a.collectAndRecord(runCtx))
+			}
+		}
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		runErr = err
 	}
+
+	cancelRun()
+	if httpSrv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = httpSrv.Shutdown(shutdownCtx)
+		cancel()
+	}
+	wg.Wait()
+	return runErr
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

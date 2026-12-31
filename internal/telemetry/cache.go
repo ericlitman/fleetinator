@@ -67,29 +67,6 @@ func (c *Cache) Delete(host string) {
 	delete(c.reports, host)
 }
 
-func (c *Cache) Prune(keep map[string]bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for host := range c.reports {
-		if !keep[host] {
-			delete(c.reports, host)
-		}
-	}
-}
-
-func (c *Cache) All() map[string]CachedReport {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make(map[string]CachedReport, len(c.reports))
-	for k, v := range c.reports {
-		out[k] = CachedReport{
-			Report:     v.report,
-			ReceivedAt: v.receivedAt.UTC(),
-		}
-	}
-	return out
-}
-
 func ClassifyFreshness(age time.Duration) Freshness {
 	switch {
 	case age > SilentAfter:
@@ -161,7 +138,10 @@ func (c *Cache) StartShhwitchPoller(ctx context.Context, client *http.Client, he
 		return
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 4 * time.Second}
+		client = &http.Client{
+			Timeout:       4 * time.Second,
+			CheckRedirect: auth.DisallowRedirects,
+		}
 	}
 	if interval <= 0 {
 		interval = 5 * time.Second

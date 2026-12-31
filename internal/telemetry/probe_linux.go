@@ -39,21 +39,21 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 }
 
 func cpuUsedPercent(prev, curr cpuSample) (float64, bool) {
-	if curr.total <= prev.total {
+	var dBusy, dIdle, dIowait uint64
+	if curr.busy > prev.busy {
+		dBusy = curr.busy - prev.busy
+	}
+	if curr.idle > prev.idle {
+		dIdle = curr.idle - prev.idle
+	}
+	if curr.iowait > prev.iowait {
+		dIowait = curr.iowait - prev.iowait
+	}
+	dTotal := dBusy + dIdle + dIowait
+	if dTotal == 0 {
 		return 0, false
 	}
-	dTotal := float64(curr.total - prev.total)
-	var dIdle float64
-	if curr.idle >= prev.idle {
-		dIdle = float64(curr.idle - prev.idle)
-	}
-	used := (1.0 - dIdle/dTotal) * 100.0
-	if used < 0 {
-		used = 0
-	} else if used > 100 {
-		used = 100
-	}
-	return used, true
+	return (float64(dBusy) / float64(dTotal)) * 100.0, true
 }
 
 func (c *Collector) sampleLinuxCPU(ctx context.Context) (float64, bool) {
@@ -96,18 +96,22 @@ func parseLinuxCPULine(line string) (cpuSample, bool) {
 		return cpuSample{}, false
 	}
 	limit := min(len(fields), 9)
-	var total, idle uint64
+	var sample cpuSample
 	for i := 1; i < limit; i++ {
 		v, err := strconv.ParseUint(fields[i], 10, 64)
 		if err != nil {
 			continue
 		}
-		total += v
-		if i == 4 || i == 5 {
-			idle += v
+		switch i {
+		case 4:
+			sample.idle = v
+		case 5:
+			sample.iowait = v
+		default:
+			sample.busy += v
 		}
 	}
-	return cpuSample{idle: idle, total: total}, total > 0
+	return sample, sample.busy+sample.idle+sample.iowait > 0
 }
 
 func readLinuxCPU() (cpuSample, bool) {

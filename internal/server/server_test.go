@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 		t.Fatalf("write hosts.json: %v", err)
 	}
 	tokensPath := filepath.Join(dir, "tokens.json")
-	if err := os.WriteFile(tokensPath, []byte(`{"linux-1":"secret-tok-1"}`), 0600); err != nil {
+	if err := os.WriteFile(tokensPath, []byte(`{"linux-1":"secret-tok-1","operator":"op-tok-1"}`), 0600); err != nil {
 		t.Fatalf("write tokens.json: %v", err)
 	}
 	st, err := store.Open(ctx, filepath.Join(dir, "fleetinator.db"))
@@ -98,6 +99,18 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 		t.Fatalf("expected 400 for trailing JSON, got %d", resp.StatusCode)
 	}
 
+	oversized := `{"host":"linux-1","bootId":"` + strings.Repeat("a", MaxTelemetryBodyBytes) + `"}`
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(oversized))
+	req.Header.Set("Authorization", "Bearer secret-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST oversized: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized telemetry payload, got %d", resp.StatusCode)
+	}
+
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(body))
 	req.Header.Set("Authorization", "bearer secret-tok-1")
 	resp, err = ts.Client().Do(req)
@@ -122,11 +135,22 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret-tok-1")
 	resp, err = ts.Client().Do(req)
 	if err != nil {
+		t.Fatalf("host token GET /v1/status: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for per-host token on /v1/status, got %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer op-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on authenticated /v1/status, got %d", resp.StatusCode)
+		t.Fatalf("expected 200 on operator /v1/status, got %d", resp.StatusCode)
 	}
 	var status StatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
@@ -172,9 +196,26 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 	if _, fresh := srv.cache.Get("linux-1"); fresh != telemetry.FreshnessMissing {
 		t.Fatalf("expected removed host telemetry to be pruned, got %s", fresh)
 	}
+
+	if err := os.WriteFile(tokensPath, []byte(`{}`), 0600); err != nil {
+		t.Fatalf("write empty tokens.json: %v", err)
+	}
+	if err := srv.Reload(); err != nil {
+		t.Fatalf("Reload empty tokens: %v", err)
+	}
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer op-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("revoked GET /v1/status: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revoking all tokens, got %d", resp.StatusCode)
+	}
 }
 
-func TestGraceWindowZeroAndNegative(t *testing.T) {
+func TestGraceWindowAndUnauthenticatedListenGuard(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	hostsPath := filepath.Join(dir, "hosts.json")
@@ -204,5 +245,12 @@ func TestGraceWindowZeroAndNegative(t *testing.T) {
 	}
 	if srv.inGraceWindow(now) {
 		t.Fatal("expected zero grace window to be disabled immediately")
+	}
+
+	if err := srv.RunHTTP(ctx, "0.0.0.0:8325"); err == nil {
+		t.Fatal("expected unauthenticated non-loopback listener to be rejected")
+	}
+	if err := srv.RunHTTP(ctx, ":8325"); err == nil {
+		t.Fatal("expected unauthenticated wildcard listener to be rejected")
 	}
 }

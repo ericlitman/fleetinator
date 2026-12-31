@@ -14,16 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-func readPrivateFile(path, label string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s %s: %w", label, path, err)
-	}
-	defer func() { _ = f.Close() }()
-
+func readRegularPrivateFile(f *os.File, path, label string) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat %s %s: %w", label, path, err)
@@ -41,24 +36,54 @@ func readPrivateFile(path, label string) ([]byte, error) {
 	return raw, nil
 }
 
-func checkPrivateDir(dir, label string) error {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func readPrivateFile(path, label string) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("open %s %s: %w", label, dir, err)
+		return nil, fmt.Errorf("open %s %s: %w", label, path, err)
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }()
+	return readRegularPrivateFile(f, path, label)
+}
 
-	info, err := f.Stat()
+func readPrivateFileInPrivateDir(path, dirLabel, fileLabel string) ([]byte, error) {
+	dir, base := filepath.Split(path)
+	if base == "" || base == "." || base == ".." {
+		return nil, fmt.Errorf("%s path %s must name a file", fileLabel, path)
+	}
+	dir = strings.TrimRight(dir, string(filepath.Separator))
+	if dir == "" {
+		if filepath.IsAbs(path) {
+			dir = string(filepath.Separator)
+		} else {
+			dir = "."
+		}
+	}
+
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("stat %s %s: %w", label, dir, err)
+		return nil, fmt.Errorf("open %s %s: %w", dirLabel, dir, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s %s must be a directory", label, dir)
+	defer func() { _ = unix.Close(dirFD) }()
+
+	var dirStat unix.Stat_t
+	if err := unix.Fstat(dirFD, &dirStat); err != nil {
+		return nil, fmt.Errorf("stat %s %s: %w", dirLabel, dir, err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("%s %s must have mode 0700 (got %04o)", label, dir, info.Mode().Perm())
+	if dirStat.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, fmt.Errorf("%s %s must be a directory", dirLabel, dir)
 	}
-	return nil
+	if dirStat.Mode&0o077 != 0 {
+		return nil, fmt.Errorf("%s %s must have mode 0700 (got %04o)", dirLabel, dir, dirStat.Mode&0o777)
+	}
+
+	fileFD, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s %s: %w", fileLabel, path, err)
+	}
+	f := os.NewFile(uintptr(fileFD), path)
+	defer func() { _ = f.Close() }()
+	return readRegularPrivateFile(f, path, fileLabel)
 }
 
 func ReadTokenFile(path string) (string, error) {
@@ -77,10 +102,7 @@ func LoadHostTokens(path string) (map[string]string, error) {
 	if path == "" {
 		return nil, nil
 	}
-	if err := checkPrivateDir(filepath.Dir(path), "tokens directory"); err != nil {
-		return nil, err
-	}
-	raw, err := readPrivateFile(path, "tokens file")
+	raw, err := readPrivateFileInPrivateDir(path, "tokens directory", "tokens file")
 	if err != nil {
 		return nil, err
 	}
@@ -88,8 +110,8 @@ func LoadHostTokens(path string) (map[string]string, error) {
 	if err := json.Unmarshal(raw, &tokens); err != nil {
 		return nil, fmt.Errorf("decode tokens file: %w", err)
 	}
-	if len(tokens) == 0 {
-		return nil, errors.New("tokens file must define at least one host token")
+	if tokens == nil {
+		return nil, errors.New("tokens file must be a JSON object")
 	}
 	for host, tok := range tokens {
 		if strings.TrimSpace(host) == "" || strings.TrimSpace(tok) == "" {
@@ -124,7 +146,7 @@ func ConstantTimeEqual(a, b string) bool {
 func ValidateTokenTransport(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("parse server URL: %w", err)
+		return errors.New("invalid server URL")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -134,7 +156,7 @@ func ValidateTokenTransport(rawURL string) error {
 		return nil
 	case "http":
 		host := u.Hostname()
-		if isLoopbackHost(host) {
+		if IsLoopbackHost(host) {
 			return nil
 		}
 		return fmt.Errorf("refusing to send bearer token over cleartext http:// to non-loopback host %q", host)
@@ -143,7 +165,42 @@ func ValidateTokenTransport(rawURL string) error {
 	}
 }
 
-func isLoopbackHost(host string) bool {
+func BuildEndpointURL(baseURL string, segments ...string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", errors.New("invalid server URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return "", errors.New("server URL must use http or https with a hostname")
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+
+	var sb strings.Builder
+	sb.WriteString(strings.TrimRight(u.EscapedPath(), "/"))
+	for _, seg := range segments {
+		sb.WriteByte('/')
+		sb.WriteString(url.PathEscape(seg))
+	}
+	joined := sb.String()
+	decoded, err := url.PathUnescape(joined)
+	if err != nil {
+		return "", errors.New("invalid endpoint path")
+	}
+	u.Path = decoded
+	u.RawPath = ""
+	if u.EscapedPath() != joined {
+		u.RawPath = joined
+	}
+	return u.String(), nil
+}
+
+func DisallowRedirects(_ *http.Request, _ []*http.Request) error {
+	return errors.New("redirects are not permitted")
+}
+
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
@@ -164,13 +221,24 @@ func RedactURL(rawURL string) string {
 	return clean.String()
 }
 
-func SanitizeError(err error) string {
+func sanitizeMessage(err error) string {
 	if err == nil {
 		return ""
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return fmt.Sprintf("%s %s: %v", urlErr.Op, RedactURL(urlErr.URL), urlErr.Err)
+		return fmt.Sprintf("%s %s: %s", urlErr.Op, RedactURL(urlErr.URL), sanitizeMessage(urlErr.Err))
 	}
-	return err.Error()
+	msg := err.Error()
+	if strings.Contains(msg, "Location") {
+		return "invalid redirect location"
+	}
+	if strings.Contains(msg, "://") || strings.Contains(msg, "@") {
+		return "invalid URL"
+	}
+	return msg
+}
+
+func SanitizeError(err error) string {
+	return sanitizeMessage(err)
 }

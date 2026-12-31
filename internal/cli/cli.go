@@ -124,7 +124,10 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 
-	cache.StartShhwitchPoller(ctx, nil, *shhwitchURL, 5*time.Second)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL, 5*time.Second)
 
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
@@ -132,7 +135,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	go func() {
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-hupCh:
 				if err := srv.Reload(); err != nil {
@@ -143,7 +146,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	}()
 
 	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", *dbPath)
-	return srv.RunHTTP(ctx, *listen)
+	return srv.RunHTTP(runCtx, *listen)
 }
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
@@ -205,14 +208,22 @@ func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(*serverURL, "/")+"/v1/status", nil)
+	endpoint, err := auth.BuildEndpointURL(*serverURL, "v1", "status")
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return errors.New(auth.SanitizeError(err))
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: auth.DisallowRedirects,
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return errors.New(auth.SanitizeError(err))
 	}

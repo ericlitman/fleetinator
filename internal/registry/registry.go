@@ -290,10 +290,10 @@ func (r Registry) ExportDataRetention() ([]byte, error) {
 func validateHTTPURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return err
+		return errors.New("invalid URL")
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-		return fmt.Errorf("invalid URL %q", raw)
+		return errors.New("URL must use http or https with a hostname and no embedded credentials")
 	}
 	return nil
 }

@@ -22,8 +22,9 @@ func TestLoadHostTokensValidationAndSymlinkRejection(t *testing.T) {
 	if err := os.WriteFile(emptyPath, []byte(`{}`), 0600); err != nil {
 		t.Fatalf("write empty: %v", err)
 	}
-	if _, err := LoadHostTokens(emptyPath); err == nil {
-		t.Fatal("expected empty tokens object to fail")
+	emptyTokens, err := LoadHostTokens(emptyPath)
+	if err != nil || len(emptyTokens) != 0 {
+		t.Fatalf("expected empty JSON object to load for full revocation, got len=%d err=%v", len(emptyTokens), err)
 	}
 
 	nullPath := filepath.Join(dir, "null.json")
@@ -45,9 +46,17 @@ func TestLoadHostTokensValidationAndSymlinkRejection(t *testing.T) {
 	if _, err := ReadTokenFile(link); err == nil {
 		t.Fatal("expected symlink token file to be rejected")
 	}
+
+	linkDir := filepath.Join(t.TempDir(), "link-secrets")
+	if err := os.Symlink(dir, linkDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := LoadHostTokens(filepath.Join(linkDir, "empty.json")); err == nil {
+		t.Fatal("expected symlinked tokens directory to be rejected")
+	}
 }
 
-func TestBearerTokenCaseInsensitiveAndTransportValidation(t *testing.T) {
+func TestBearerTokenTransportEndpointAndSanitization(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, "https://example.test", nil)
 	req.Header.Set("Authorization", "bearer my-secret-token")
 	tok, ok := BearerToken(req)
@@ -64,14 +73,29 @@ func TestBearerTokenCaseInsensitiveAndTransportValidation(t *testing.T) {
 	if err := ValidateTokenTransport("http://100.64.0.1:8325"); err == nil {
 		t.Fatal("expected remote http to be rejected")
 	}
+	if err := ValidateTokenTransport("https://user:topsecret@example.test/%ZZ"); err == nil || strings.Contains(err.Error(), "topsecret") {
+		t.Fatalf("expected parse error without credentials, got %v", err)
+	}
+
+	endpoint, err := BuildEndpointURL("https://x11.example.test:8325/proxy?k=1#frag", "v1", "telemetry", "linux-1")
+	if err != nil {
+		t.Fatalf("BuildEndpointURL: %v", err)
+	}
+	if endpoint != "https://x11.example.test:8325/proxy/v1/telemetry/linux-1?k=1" {
+		t.Fatalf("unexpected endpoint URL: %q", endpoint)
+	}
 
 	redacted := RedactURL("https://user:pass@x11.example.test:8325/v1/status?token=abc#frag")
 	if strings.Contains(redacted, "pass") || strings.Contains(redacted, "abc") {
 		t.Fatalf("expected credentials/query redacted, got %q", redacted)
 	}
 
-	sanitized := SanitizeError(&url.Error{Op: "Get", URL: "https://u:secret@host.test/a?k=v", Err: errors.New("boom")})
-	if strings.Contains(sanitized, "secret") || strings.Contains(sanitized, "k=v") {
+	sanitized := SanitizeError(&url.Error{
+		Op:  "Get",
+		URL: "https://u:secret@host.test/a?k=v",
+		Err: errors.New(`failed to parse Location header "https://admin:redirsecret@other.test/%ZZ": invalid URL escape`),
+	})
+	if strings.Contains(sanitized, "secret") || strings.Contains(sanitized, "redirsecret") || strings.Contains(sanitized, "k=v") {
 		t.Fatalf("expected sanitized error without secrets, got %q", sanitized)
 	}
 }

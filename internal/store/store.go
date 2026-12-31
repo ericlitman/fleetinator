@@ -191,14 +191,27 @@ func Open(ctx context.Context, path string) (*Store, error) {
 }
 
 func OpenExisting(ctx context.Context, path string) (*Store, error) {
-	info, err := os.Stat(path)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source db %s: %w", path, err)
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source db %s: %w", path, err)
+	}
+	info, err := os.Stat(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat source db %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source db %s must be a regular file", path)
 	}
-	return openDB(ctx, path, false)
+	return openDB(ctx, absPath, false)
+}
+
+func sqliteURI(absPath, mode string) string {
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(absPath)
+	return "file:" + escaped + "?mode=" + mode
 }
 
 func openDB(ctx context.Context, path string, create bool) (*Store, error) {
@@ -207,12 +220,10 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 		return nil, fmt.Errorf("resolve db path: %w", err)
 	}
 	dir := filepath.Dir(absPath)
+	dsn := absPath
 	if create {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
-		}
-		if err := os.Chmod(dir, 0700); err != nil {
-			return nil, fmt.Errorf("chmod db dir: %w", err)
 		}
 		f, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
@@ -225,9 +236,11 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 		if err := f.Close(); err != nil {
 			return nil, err
 		}
+	} else {
+		dsn = sqliteURI(absPath, "rw")
 	}
 
-	db, err := sql.Open("sqlite", absPath)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -235,10 +248,11 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA synchronous=FULL;",
+	}
+	if create {
+		pragmas = append([]string{"PRAGMA journal_mode=WAL;"}, pragmas...)
 	}
 	for _, p := range pragmas {
 		if _, err := db.ExecContext(ctx, p); err != nil {
@@ -251,11 +265,11 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("init schema: %w", err)
 		}
-	}
-	for _, sidecar := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
-		if err := os.Chmod(sidecar, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = db.Close()
-			return nil, fmt.Errorf("chmod %s: %w", sidecar, err)
+		for _, sidecar := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
+			if err := os.Chmod(sidecar, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = db.Close()
+				return nil, fmt.Errorf("chmod %s: %w", sidecar, err)
+			}
 		}
 	}
 	return &Store{path: absPath, db: db}, nil
@@ -356,6 +370,16 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	return c, nil
 }
 
+func resolveCanonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(p))
+	}
+	return filepath.Clean(p)
+}
+
 func sameTargetPath(srcPath, destPath string) (bool, error) {
 	absSrc, err := filepath.Abs(srcPath)
 	if err != nil {
@@ -368,10 +392,8 @@ func sameTargetPath(srcPath, destPath string) (bool, error) {
 	if filepath.Clean(absSrc) == filepath.Clean(absDest) {
 		return true, nil
 	}
-	if resolvedSrc, err := filepath.EvalSymlinks(absSrc); err == nil {
-		if resolvedDest, err := filepath.EvalSymlinks(absDest); err == nil && resolvedSrc == resolvedDest {
-			return true, nil
-		}
+	if resolveCanonicalPath(absSrc) == resolveCanonicalPath(absDest) {
+		return true, nil
 	}
 	srcInfo, srcErr := os.Stat(absSrc)
 	destInfo, destErr := os.Stat(absDest)
@@ -386,12 +408,14 @@ func (s *Store) Backup(ctx context.Context, destPath string, verify bool) (Count
 	if err != nil {
 		return Counts{}, fmt.Errorf("resolve backup path: %w", err)
 	}
-	same, err := sameTargetPath(s.path, absDest)
-	if err != nil {
-		return Counts{}, err
-	}
-	if same {
-		return Counts{}, errors.New("backup destination must not be the live source database")
+	for _, protected := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		same, err := sameTargetPath(protected, absDest)
+		if err != nil {
+			return Counts{}, err
+		}
+		if same {
+			return Counts{}, errors.New("backup destination must not be the live source database or its WAL/SHM files")
+		}
 	}
 	if info, err := os.Stat(absDest); err == nil {
 		if info.IsDir() {
@@ -433,9 +457,14 @@ func (s *Store) Backup(ctx context.Context, destPath string, verify bool) (Count
 	if err := os.Rename(tmpPath, absDest); err != nil {
 		return Counts{}, err
 	}
-	if df, err := os.Open(destDir); err == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	df, err := os.Open(destDir)
+	if err != nil {
+		return Counts{}, fmt.Errorf("open backup dir for sync: %w", err)
+	}
+	syncErr := df.Sync()
+	closeErr := df.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return Counts{}, fmt.Errorf("sync backup dir: %w", err)
 	}
 	return counts, nil
 }

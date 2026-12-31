@@ -112,11 +112,13 @@ func normalizeExecArgs(role Role, execArgs []string) ([]string, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if pathFlags[arg] && i+1 < len(args) {
-			abs, err := filepath.Abs(args[i+1])
-			if err != nil {
-				return nil, err
+			if args[i+1] != "" {
+				abs, err := filepath.Abs(args[i+1])
+				if err != nil {
+					return nil, err
+				}
+				args[i+1] = abs
 			}
-			args[i+1] = abs
 			i++
 			continue
 		}
@@ -128,7 +130,31 @@ func normalizeExecArgs(role Role, execArgs []string) ([]string, error) {
 			args[i] = flagName + "=" + abs
 		}
 	}
+	if role == RoleAgent && !hasNonEmptyFlag(args[1:], "--server", "-server") {
+		return nil, errors.New("agent service install requires --server <url>")
+	}
 	return args, nil
+}
+
+func hasNonEmptyFlag(args []string, names ...string) bool {
+	found := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
+		for _, name := range names {
+			if args[i] == name {
+				found = i+1 < len(args) && strings.TrimSpace(args[i+1]) != ""
+				i++
+				break
+			}
+			if val, ok := strings.CutPrefix(args[i], name+"="); ok {
+				found = strings.TrimSpace(val) != ""
+				break
+			}
+		}
+	}
+	return found
 }
 
 func renderSystemdUnit(role Role, argv []string, workDir string) string {
@@ -140,7 +166,7 @@ func renderSystemdUnit(role Role, argv []string, workDir string) string {
 	var body strings.Builder
 	fmt.Fprintf(&body, "[Unit]\nDescription=fleetinator %s\nAfter=network-online.target\n[Service]\n", role)
 	if workDir != "" {
-		fmt.Fprintf(&body, "WorkingDirectory=%s\n", quote(workDir))
+		fmt.Fprintf(&body, "WorkingDirectory=%s\n", strings.ReplaceAll(workDir, "%", "%%"))
 	}
 	fmt.Fprintf(&body, "ExecStart=%s\n", strings.Join(quoted, " "))
 	if role == RoleServer {

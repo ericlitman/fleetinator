@@ -32,8 +32,9 @@ type Collector struct {
 }
 
 type cpuSample struct {
-	idle  uint64
-	total uint64
+	busy   uint64
+	idle   uint64
+	iowait uint64
 }
 
 func (c *Collector) Collect(ctx context.Context) HostReport {
@@ -156,18 +157,17 @@ func collectT3(ctx context.Context, home, t3URL string) T3Status {
 	if err == nil {
 		status.EnvironmentID = strings.TrimSpace(string(envData))
 	}
-	if t3URL == "" {
-		t3URL = "http://127.0.0.1:3773"
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(t3URL, "/")+"/", nil)
-	if err == nil {
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if t3URL != "" {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(t3URL, "/")+"/", nil)
 		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode < 500 {
-				status.Reachable = true
+			resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode < 500 {
+					status.Reachable = true
+				}
 			}
 		}
 	}

@@ -11,8 +11,24 @@ import (
 func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "state", "fleetinator.db")
+	existingDir := filepath.Join(dir, "shared")
+	if err := os.MkdirAll(existingDir, 0755); err != nil {
+		t.Fatalf("mkdir shared: %v", err)
+	}
+	if err := os.Chmod(existingDir, 0755); err != nil {
+		t.Fatalf("chmod shared: %v", err)
+	}
+	sharedDB := filepath.Join(existingDir, "shared.db")
+	sharedSt, err := Open(ctx, sharedDB)
+	if err != nil {
+		t.Fatalf("Open shared: %v", err)
+	}
+	_ = sharedSt.Close()
+	if info, err := os.Stat(existingDir); err != nil || info.Mode().Perm() != 0755 {
+		t.Fatalf("expected existing parent dir mode 0755 preserved, got %04o err=%v", info.Mode().Perm(), err)
+	}
 
+	dbPath := filepath.Join(dir, "state", "fleetinator.db")
 	st, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -20,10 +36,10 @@ func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	if info, err := os.Stat(filepath.Dir(dbPath)); err != nil || info.Mode().Perm() != 0700 {
-		t.Fatalf("expected state dir mode 0700, got %v err=%v", info.Mode().Perm(), err)
+		t.Fatalf("expected newly created state dir mode 0700, got %04o err=%v", info.Mode().Perm(), err)
 	}
 	if info, err := os.Stat(dbPath); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected db file mode 0600, got %v err=%v", info.Mode().Perm(), err)
+		t.Fatalf("expected db file mode 0600, got %04o err=%v", info.Mode().Perm(), err)
 	}
 	var syncMode int
 	if err := st.db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode); err != nil {
@@ -95,8 +111,10 @@ func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 		t.Fatalf("InsertAssignment: %v", err)
 	}
 
-	if _, err := st.Backup(ctx, dbPath, true); err == nil {
-		t.Fatal("expected Backup to reject overwriting source db")
+	for _, forbidden := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if _, err := st.Backup(ctx, forbidden, true); err == nil {
+			t.Fatalf("expected Backup to reject overwriting %s", forbidden)
+		}
 	}
 
 	backupPath := filepath.Join(dir, "backup", "fleetinator-backup.db")
@@ -108,10 +126,17 @@ func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 		t.Fatalf("unexpected backup counts: %+v", counts)
 	}
 	if info, err := os.Stat(backupPath); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected backup mode 0600, got %v err=%v", info.Mode().Perm(), err)
+		t.Fatalf("expected backup mode 0600, got %04o err=%v", info.Mode().Perm(), err)
 	}
 
-	if _, err := OpenExisting(ctx, filepath.Join(dir, "missing.db")); err == nil {
+	missingPath := filepath.Join(dir, "missing.db")
+	if _, err := OpenExisting(ctx, missingPath); err == nil {
 		t.Fatal("expected OpenExisting to fail on missing db")
+	}
+	if _, err := openDB(ctx, missingPath, false); err == nil {
+		t.Fatal("expected openDB(create=false) to fail without creating missing db")
+	}
+	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
+		t.Fatalf("expected missing db not to be created, stat err=%v", err)
 	}
 }
