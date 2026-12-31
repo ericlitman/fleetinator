@@ -29,29 +29,19 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		}
 	}
 
-	if memStr := sysctlString(ctx, "hw.memsize"); memStr != "" {
-		if totalBytes, err := strconv.ParseUint(memStr, 10, 64); err == nil && totalBytes > 0 {
-			rep.MemTotalGB = float64(totalBytes) / (1024 * 1024 * 1024)
-			if availBytes, ok := readDarwinAvailMem(ctx); ok {
-				rep.MemAvailGB = float64(availBytes) / (1024 * 1024 * 1024)
-				rep.MemAvailRatio = float64(availBytes) / float64(totalBytes)
-			}
+	if totalBytes, err := strconv.ParseUint(sysctlString(ctx, "hw.memsize"), 10, 64); err == nil && totalBytes > 0 {
+		totalGB := float64(totalBytes) / (1024 * 1024 * 1024)
+		rep.MemTotalGB = &totalGB
+		if availBytes, ok := readDarwinAvailMem(ctx); ok {
+			availGB := float64(availBytes) / (1024 * 1024 * 1024)
+			ratio := availGB / totalGB
+			rep.MemAvailGB = &availGB
+			rep.MemAvailRatio = &ratio
 		}
 	}
 
-	switch sysctlString(ctx, "kern.memorystatus_vm_pressure_level") {
-	case "1":
-		rep.Pressure.Memory = PressureNormal
-	case "2":
-		rep.Pressure.Memory = PressureElevated
-	case "4":
-		rep.Pressure.Memory = PressureSevere
-	default:
-		rep.Pressure.Memory = PressureUnknown
-	}
-
 	if used, ok := readDarwinCPUUsed(ctx); ok {
-		rep.CPUUsedPercent = used
+		rep.CPUUsedPercent = &used
 	}
 }
 
@@ -73,11 +63,13 @@ func readDarwinAvailMem(ctx context.Context) (uint64, bool) {
 		return 0, false
 	}
 	text := string(out)
-	var pageSize uint64 = 16384
-	if m := darwinPageSizeRe.FindStringSubmatch(text); len(m) == 2 {
-		if ps, err := strconv.ParseUint(m[1], 10, 64); err == nil && ps > 0 {
-			pageSize = ps
-		}
+	m := darwinPageSizeRe.FindStringSubmatch(text)
+	if m == nil {
+		return 0, false
+	}
+	pageSize, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0, false
 	}
 	var freePages, inactivePages, speculativePages, purgeablePages uint64
 	for _, line := range strings.Split(text, "\n") {

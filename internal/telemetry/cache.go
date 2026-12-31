@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 const (
 	StaleAfter  = 20 * time.Second
 	SilentAfter = 60 * time.Second
+
+	ShhwitchPollInterval = 5 * time.Second
 )
 
 type cachedEntry struct {
@@ -61,12 +64,6 @@ func (c *Cache) Get(host string) (CachedReport, Freshness) {
 	}, ClassifyFreshness(c.now().Sub(rec.receivedAt))
 }
 
-func (c *Cache) Delete(host string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.reports, host)
-}
-
 func ClassifyFreshness(age time.Duration) Freshness {
 	switch {
 	case age > SilentAfter:
@@ -92,6 +89,12 @@ func (c *Cache) Shhwitch() ShhwitchSnapshot {
 
 func (c *Cache) PollShhwitchOnce(ctx context.Context, client *http.Client, healthURL string) ShhwitchSnapshot {
 	snap := ShhwitchSnapshot{PolledAt: c.now().UTC()}
+	u, err := url.Parse(healthURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		snap.Error = "shhwitch URL must use http or https with a hostname and no embedded credentials"
+		c.SetShhwitch(snap)
+		return snap
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
 		snap.Error = auth.SanitizeError(err)
@@ -133,7 +136,7 @@ func (c *Cache) PollShhwitchOnce(ctx context.Context, client *http.Client, healt
 	return snap
 }
 
-func (c *Cache) StartShhwitchPoller(ctx context.Context, client *http.Client, healthURL string, interval time.Duration) {
+func (c *Cache) StartShhwitchPoller(ctx context.Context, client *http.Client, healthURL string) {
 	if healthURL == "" {
 		return
 	}
@@ -143,12 +146,9 @@ func (c *Cache) StartShhwitchPoller(ctx context.Context, client *http.Client, he
 			CheckRedirect: auth.DisallowRedirects,
 		}
 	}
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
 	go func() {
 		c.PollShhwitchOnce(ctx, client, healthURL)
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(ShhwitchPollInterval)
 		defer ticker.Stop()
 		for {
 			select {

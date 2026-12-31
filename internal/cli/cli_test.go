@@ -60,7 +60,7 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	stdout.Reset()
 	dbPath := filepath.Join(dir, "fleet.db")
 	backupPath := filepath.Join(dir, "fleet.backup.db")
-	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath, "--verify"}, "v-test", &stdout, &stderr); err == nil {
+	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath}, "v-test", &stdout, &stderr); err == nil {
 		t.Fatal("expected backup to reject nonexistent source db")
 	}
 
@@ -70,11 +70,26 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	}
 	_ = st.Close()
 
-	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath, "--verify"}, "v-test", &stdout, &stderr); err != nil {
+	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath}, "v-test", &stdout, &stderr); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "backup ok:") {
 		t.Fatalf("unexpected backup output: %q", stdout.String())
+	}
+
+	for _, cmd := range [][]string{
+		{"service", "agent", "status"},
+		{"server"},
+		{"agent", "--server", "https://x11.example.test:8325"},
+		{"status"},
+		{"status", "--token-file", "operator.token", "extra"},
+		{"backup", "--db", dbPath, "--out", filepath.Join(dir, "unused.db"), "extra"},
+		{"backup", "--db", dbPath, "--out", backupPath},
+		{"hosts", "validate", "--file", hostsPath, "extra"},
+	} {
+		if err := Run(ctx, cmd, "v-test", &stdout, &stderr); err == nil {
+			t.Errorf("expected %v to be rejected", cmd)
+		}
 	}
 
 	for _, cmd := range [][]string{

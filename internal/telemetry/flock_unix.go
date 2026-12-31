@@ -3,25 +3,16 @@
 package telemetry
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-type slotFilePayload struct {
-	PID          int    `json:"pid"`
-	Label        string `json:"label"`
-	LeaseID      string `json:"leaseId"`
-	WorktreePath string `json:"cwd"`
-}
-
-func ProbeHeavySlots(dir string) ([]HeavySlotHolder, error) {
+func ProbeHeavySlots(dir string) ([]int, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -29,26 +20,25 @@ func ProbeHeavySlots(dir string) ([]HeavySlotHolder, error) {
 	if err != nil {
 		return nil, err
 	}
-	var holders []HeavySlotHolder
+	var slots []int
 	for _, entry := range entries {
-		if entry.IsDir() {
+		slot, ok := parseNumericSlotName(entry.Name())
+		if !ok || entry.IsDir() {
 			continue
 		}
-		slotNum, ok := parseNumericSlotName(entry.Name())
-		if !ok {
+		held, err := isLocked(filepath.Join(dir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		held, raw, err := probeFlock(path)
-		if err != nil || !held {
-			continue
+		if err != nil {
+			return nil, err
 		}
-		holders = append(holders, parseSlotHolder(slotNum, raw))
+		if held {
+			slots = append(slots, slot)
+		}
 	}
-	slices.SortFunc(holders, func(a, b HeavySlotHolder) int {
-		return a.Slot - b.Slot
-	})
-	return holders, nil
+	slices.Sort(slots)
+	return slots, nil
 }
 
 func parseNumericSlotName(name string) (int, bool) {
@@ -59,37 +49,19 @@ func parseNumericSlotName(name string) (int, bool) {
 	return n, true
 }
 
-func probeFlock(path string) (bool, string, error) {
+func isLocked(path string) (bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
-		return false, "", err
+		return false, err
 	}
 	defer func() { _ = f.Close() }()
 
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			data, _ := os.ReadFile(path)
-			return true, strings.TrimSpace(string(data)), nil
-		}
-		return false, "", err
+	err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return true, nil
 	}
-	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-	return false, "", nil
-}
-
-func parseSlotHolder(slot int, raw string) HeavySlotHolder {
-	holder := HeavySlotHolder{Slot: slot, Raw: raw}
-	if raw == "" {
-		return holder
+	if err != nil {
+		return false, &os.PathError{Op: "flock", Path: path, Err: err}
 	}
-	var payload slotFilePayload
-	if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &payload) == nil {
-		holder.PID = payload.PID
-		holder.Label = payload.Label
-		holder.LeaseID = payload.LeaseID
-		holder.WorktreePath = payload.WorktreePath
-		return holder
-	}
-	holder.Label = raw
-	return holder
+	return false, unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }

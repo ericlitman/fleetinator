@@ -4,7 +4,6 @@ package telemetry
 
 import (
 	"math"
-	"path/filepath"
 	"testing"
 )
 
@@ -24,9 +23,5 @@ func TestParseLinuxCPUExcludesGuestAndHandlesIowaitDecrease(t *testing.T) {
 	)
 	if !ok || math.Abs(used-80.0) > 1e-9 {
 		t.Fatalf("expected iowait decrease with 80 busy and 20 idle ticks to report 80%%, got ok=%v used=%f", ok, used)
-	}
-
-	if level := readLinuxPSI(filepath.Join(t.TempDir(), "missing")); level != PressureUnknown {
-		t.Fatalf("expected missing PSI file to report PressureUnknown, got %q", level)
 	}
 }

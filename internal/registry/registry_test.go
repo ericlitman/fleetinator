@@ -104,8 +104,8 @@ func TestValidateRejectsUnknownFields(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsUnsafeHostNames(t *testing.T) {
-	for _, bad := range []string{"../evil", "host/sub", "host?q=1", "-leading-dash"} {
+func TestValidateRejectsUnsafeAndReservedHostNames(t *testing.T) {
+	for _, bad := range []string{"../evil", "host/sub", "host?q=1", "-leading-dash", "operator"} {
 		raw := []byte(`{"version":1,"hosts":[{"host":"` + bad + `","os":"linux","weight":10,"singleCore":100,"multiCore":200,"totalCpuCores":4,"totalMemGb":8,"capacityUnits":1,"heavyRunSlots":1}]}`)
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("expected host %q to be rejected", bad)

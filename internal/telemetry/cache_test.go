@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,11 +31,6 @@ func TestCacheFreshnessTransitions(t *testing.T) {
 	if _, state := cache.Get("linux-1"); state != FreshnessSilent {
 		t.Fatalf("expected silent at 65s, got %s", state)
 	}
-
-	cache.Delete("linux-1")
-	if _, state := cache.Get("linux-1"); state != FreshnessMissing {
-		t.Fatalf("expected missing after Delete, got %s", state)
-	}
 }
 
 func TestPollShhwitchAccepts503DegradedPayload(t *testing.T) {
@@ -51,5 +47,25 @@ func TestPollShhwitchAccepts503DegradedPayload(t *testing.T) {
 	}
 	if snap.Hosts["linux-1"].State != "watching" {
 		t.Fatalf("unexpected host state: %+v", snap.Hosts["linux-1"])
+	}
+}
+
+func TestPollShhwitchRejectsUnsafeURLWithoutLeakingIt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"hosts":{}}`))
+	}))
+	defer srv.Close()
+
+	cache := NewCache(nil)
+	for _, raw := range []string{
+		strings.Replace(srv.URL, "http://", "http://user:topsecret@", 1),
+		"http://user:topsecret@127.0.0.1:8322/%ZZ",
+		"file:///etc/hostname",
+		"http:///health",
+	} {
+		snap := cache.PollShhwitchOnce(context.Background(), http.DefaultClient, raw)
+		if snap.Reachable || snap.Error == "" || strings.Contains(snap.Error, "topsecret") {
+			t.Errorf("expected a sanitized rejection of %q, got %+v", raw, snap)
+		}
 	}
 }

@@ -12,10 +12,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -23,7 +21,6 @@ import (
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/server"
-	"github.com/ericlitman/fleetinator/internal/service"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
@@ -50,8 +47,6 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 		return runBackup(ctx, args[1:], stdout)
 	case "hosts":
 		return runHosts(args[1:], stdout)
-	case "service":
-		return runService(ctx, args[1:])
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -63,11 +58,10 @@ func printUsage(w io.Writer) {
 
 Commands:
   server   Run the fleetinator control-plane server
-  agent    Run the per-host telemetry and supervision agent
+  agent    Run the per-host telemetry agent
   status   Show live fleet status from fleetinator server
   backup   Take and verify a WAL-safe SQLite backup
   hosts    Validate or export the authoritative hosts registry
-  service  Install, uninstall, restart, inspect, or tail local services
   version  Print build version`)
 }
 
@@ -89,7 +83,13 @@ func parseFlags(fs *flag.FlagSet, args []string) (helped bool, err error) {
 	if errors.Is(err, flag.ErrHelp) {
 		return true, nil
 	}
-	return false, err
+	if err != nil {
+		return false, err
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	return false, nil
 }
 
 func runServer(ctx context.Context, args []string, stderr io.Writer) error {
@@ -100,9 +100,11 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	dbPath := fs.String("db", filepath.Join(defaultStateDir(), "fleetinator.db"), "path to SQLite WAL database")
 	listen := fs.String("listen", "127.0.0.1:8325", "HTTP listen address")
 	shhwitchURL := fs.String("shhwitch-url", "http://127.0.0.1:8322/health", "shhwitch health URL (empty disables)")
-	grace := fs.Duration("grace", server.DefaultGraceWindow, "startup telemetry grace window")
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
+	}
+	if *tokensPath == "" {
+		return errors.New("server requires --tokens <path>")
 	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
@@ -114,11 +116,8 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 	cache := telemetry.NewCache(nil)
 	srv, err := server.New(server.Config{
-		HostsPath:   *hostsPath,
-		TokensPath:  *tokensPath,
-		ShhwitchURL: *shhwitchURL,
-		GraceWindow: grace,
-		Logger:      logger,
+		HostsPath:  *hostsPath,
+		TokensPath: *tokensPath,
 	}, st, cache)
 	if err != nil {
 		return err
@@ -127,23 +126,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL, 5*time.Second)
-
-	hupCh := make(chan os.Signal, 1)
-	signal.Notify(hupCh, syscall.SIGHUP)
-	defer signal.Stop(hupCh)
-	go func() {
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-hupCh:
-				if err := srv.Reload(); err != nil {
-					logger.Error("SIGHUP reload failed; keeping previous registry", "err", err)
-				}
-			}
-		}
-	}()
+	cache.StartShhwitchPoller(runCtx, nil, *shhwitchURL)
 
 	logger.Info("starting fleetinator server", "listen", *listen, "hosts", *hostsPath, "db", *dbPath)
 	return srv.RunHTTP(runCtx, *listen)
@@ -157,35 +140,27 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	host := fs.String("host", defaultHost, "short fleet host name")
 	serverURL := fs.String("server", "", "fleetinator server base URL")
 	tokenFile := fs.String("token-file", "", "path to host bearer token file (mode 0600)")
-	listen := fs.String("listen", "127.0.0.1:8326", "local typed agent HTTP listen address (empty disables)")
-	interval := fs.Duration("interval", agent.DefaultInterval, "heartbeat interval")
-	t3URL := fs.String("t3-url", "http://127.0.0.1:3773", "local T3 Code URL")
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
 	}
-
-	var token string
-	if *tokenFile != "" {
-		var err error
-		token, err = auth.ReadTokenFile(*tokenFile)
-		if err != nil {
-			return err
-		}
+	if *tokenFile == "" {
+		return errors.New("agent requires --token-file <path>")
+	}
+	token, err := auth.ReadTokenFile(*tokenFile)
+	if err != nil {
+		return err
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	ag, err := agent.New(agent.Config{
-		Host:       *host,
-		ServerURL:  *serverURL,
-		Token:      token,
-		ListenAddr: *listen,
-		Interval:   *interval,
-		T3URL:      *t3URL,
-		Logger:     logger,
+		Host:      *host,
+		ServerURL: *serverURL,
+		Token:     token,
+		Logger:    logger,
 	})
 	if err != nil {
 		return err
 	}
-	logger.Info("starting fleetinator agent", "host", *host, "server", auth.RedactURL(*serverURL), "listen", *listen)
+	logger.Info("starting fleetinator agent", "host", *host, "server", auth.RedactURL(*serverURL))
 	return ag.Run(ctx)
 }
 
@@ -197,18 +172,14 @@ func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
 	}
-	var token string
-	if *tokenFile != "" {
-		var err error
-		token, err = auth.ReadTokenFile(*tokenFile)
-		if err != nil {
-			return err
-		}
-		if err := auth.ValidateTokenTransport(*serverURL); err != nil {
-			return err
-		}
+	if *tokenFile == "" {
+		return errors.New("status requires --token-file <path>")
 	}
-	endpoint, err := auth.BuildEndpointURL(*serverURL, "v1", "status")
+	token, err := auth.ReadTokenFile(*tokenFile)
+	if err != nil {
+		return err
+	}
+	endpoint, err := auth.BuildAuthenticatedEndpointURL(*serverURL, "v1", "status")
 	if err != nil {
 		return err
 	}
@@ -216,9 +187,7 @@ func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return errors.New(auth.SanitizeError(err))
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	client := &http.Client{
 		Timeout:       5 * time.Second,
 		CheckRedirect: auth.DisallowRedirects,
@@ -248,12 +217,19 @@ func runStatus(ctx context.Context, args []string, stdout io.Writer) error {
 	for _, h := range st.Hosts {
 		cpuStr, memStr, diskStr, heavyStr, shhStr := "-", "-", "-", "-", "-"
 		if h.Telemetry != nil {
-			cpuStr = fmt.Sprintf("%.1f%%", h.Telemetry.CPUUsedPercent)
-			memStr = fmt.Sprintf("%.1f/%.0fG", h.Telemetry.MemAvailGB, h.Telemetry.MemTotalGB)
+			if h.Telemetry.CPUUsedPercent != nil {
+				cpuStr = fmt.Sprintf("%.1f%%", *h.Telemetry.CPUUsedPercent)
+			}
+			if h.Telemetry.MemAvailGB != nil && h.Telemetry.MemTotalGB != nil {
+				memStr = fmt.Sprintf("%.1f/%.0fG", *h.Telemetry.MemAvailGB, *h.Telemetry.MemTotalGB)
+			}
 			if len(h.Telemetry.Disks) > 0 {
 				diskStr = fmt.Sprintf("%.0fG", h.Telemetry.Disks[0].FreeGB)
 			}
-			heavyStr = fmt.Sprintf("%d/%d", len(h.Telemetry.HeavySlotHolders), h.Config.HeavyRunSlots)
+			heavyStr = "err"
+			if h.Telemetry.HeavySlotError == "" {
+				heavyStr = fmt.Sprintf("%d/%d", len(h.Telemetry.HeavySlots), h.Config.HeavyRunSlots)
+			}
 		}
 		if h.Shhwitch != nil {
 			shhStr = h.Shhwitch.State
@@ -268,7 +244,6 @@ func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	dbPath := fs.String("db", filepath.Join(defaultStateDir(), "fleetinator.db"), "source SQLite WAL database path")
 	outPath := fs.String("out", "", "destination backup SQLite file path")
-	verify := fs.Bool("verify", true, "verify integrity and foreign keys on the backup")
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
 	}
@@ -280,16 +255,10 @@ func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	counts, err := st.Backup(ctx, *outPath, *verify)
-	if err != nil {
+	if err := st.Backup(ctx, *outPath); err != nil {
 		return err
 	}
-	if *verify {
-		_, err = fmt.Fprintf(stdout, "backup ok: %s (reservations=%d workers=%d assignments=%d)\n",
-			*outPath, counts.ActiveReservations, counts.ActiveWorkers, counts.ActiveAssignments)
-		return err
-	}
-	_, err = fmt.Fprintf(stdout, "backup written: %s\n", *outPath)
+	_, err = fmt.Fprintf(stdout, "backup ok: %s\n", *outPath)
 	return err
 }
 
@@ -338,30 +307,4 @@ func runHosts(args []string, stdout io.Writer) error {
 	default:
 		return fmt.Errorf("unknown hosts subcommand %q", args[0])
 	}
-}
-
-func runService(ctx context.Context, args []string) error {
-	if len(args) < 2 {
-		return errors.New("usage: fleetinator service <server|agent> <install|uninstall|restart|status|logs> [-- <exec-args...>]")
-	}
-	role := service.Role(args[0])
-	action := args[1]
-	if action == "logs" {
-		fs := flag.NewFlagSet("service logs", flag.ContinueOnError)
-		lines := fs.Int("lines", 50, "number of lines")
-		follow := fs.Bool("follow", false, "follow log output")
-		if helped, err := parseFlags(fs, args[2:]); err != nil || helped {
-			return err
-		}
-		return service.Logs(ctx, role, *lines, *follow)
-	}
-	var execArgs []string
-	if len(args) > 2 {
-		rest := args[2:]
-		if rest[0] == "--" {
-			rest = rest[1:]
-		}
-		execArgs = rest
-	}
-	return service.Manage(ctx, role, action, execArgs)
 }

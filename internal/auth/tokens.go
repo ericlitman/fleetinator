@@ -19,15 +19,18 @@ import (
 )
 
 func readRegularPrivateFile(f *os.File, path, label string) ([]byte, error) {
-	info, err := f.Stat()
-	if err != nil {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return nil, fmt.Errorf("stat %s %s: %w", label, path, err)
 	}
-	if !info.Mode().IsRegular() {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, fmt.Errorf("%s %s must be a regular file", label, path)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s %s must not be group/world accessible (mode %04o)", label, path, info.Mode().Perm())
+	if st.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("%s %s must be owned by the current user", label, path)
+	}
+	if st.Mode&0o077 != 0 {
+		return nil, fmt.Errorf("%s %s must not be group/world accessible (mode %04o)", label, path, st.Mode&0o777)
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
@@ -73,6 +76,9 @@ func readPrivateFileInPrivateDir(path, dirLabel, fileLabel string) ([]byte, erro
 	if dirStat.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil, fmt.Errorf("%s %s must be a directory", dirLabel, dir)
 	}
+	if dirStat.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("%s %s must be owned by the current user", dirLabel, dir)
+	}
 	if dirStat.Mode&0o077 != 0 {
 		return nil, fmt.Errorf("%s %s must have mode 0700 (got %04o)", dirLabel, dir, dirStat.Mode&0o777)
 	}
@@ -99,9 +105,6 @@ func ReadTokenFile(path string) (string, error) {
 }
 
 func LoadHostTokens(path string) (map[string]string, error) {
-	if path == "" {
-		return nil, nil
-	}
 	raw, err := readPrivateFileInPrivateDir(path, "tokens directory", "tokens file")
 	if err != nil {
 		return nil, err
@@ -143,36 +146,25 @@ func ConstantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func ValidateTokenTransport(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return errors.New("invalid server URL")
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		if u.Hostname() == "" {
-			return errors.New("server URL requires a hostname")
-		}
-		return nil
-	case "http":
-		host := u.Hostname()
-		if IsLoopbackHost(host) {
-			return nil
-		}
-		return fmt.Errorf("refusing to send bearer token over cleartext http:// to non-loopback host %q", host)
-	default:
-		return fmt.Errorf("unsupported server URL scheme %q", u.Scheme)
-	}
-}
-
-func BuildEndpointURL(baseURL string, segments ...string) (string, error) {
+func BuildAuthenticatedEndpointURL(baseURL string, segments ...string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", errors.New("invalid server URL")
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
-		return "", errors.New("server URL must use http or https with a hostname")
+	if u.User != nil {
+		return "", errors.New("server URL must not embed credentials")
+	}
+	switch u.Scheme {
+	case "https":
+		if u.Hostname() == "" {
+			return "", errors.New("server URL requires a hostname")
+		}
+	case "http":
+		if !IsLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("refusing to send bearer token over cleartext http:// to %q; use https:// or a loopback IP", u.Hostname())
+		}
+	default:
+		return "", fmt.Errorf("unsupported server URL scheme %q", u.Scheme)
 	}
 	u.Fragment = ""
 	u.RawFragment = ""
@@ -201,9 +193,6 @@ func DisallowRedirects(_ *http.Request, _ []*http.Request) error {
 }
 
 func IsLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }

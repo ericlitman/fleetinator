@@ -111,6 +111,9 @@ func (r Registry) Validate() error {
 		if name == "" || name != h.Host || !hostNameRe.MatchString(name) {
 			return fmt.Errorf("invalid host name %q", h.Host)
 		}
+		if name == "operator" {
+			return fmt.Errorf("host name %q is reserved for the operator token", name)
+		}
 		if seen[name] {
 			return fmt.Errorf("duplicate host %q", name)
 		}

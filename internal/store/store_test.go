@@ -1,142 +1,247 @@
+//go:build unix
+
 package store
 
 import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"syscall"
 	"testing"
-	"time"
 )
 
-func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
+func openStore(t *testing.T, path string) *Store {
+	t.Helper()
+	st, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func readNotes(t *testing.T, st *Store) []string {
+	t.Helper()
+	rows, err := st.db.Query(`SELECT body FROM notes ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query notes: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			t.Fatalf("scan note: %v", err)
+		}
+		got = append(got, body)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read notes: %v", err)
+	}
+	return got
+}
+
+func requireMode(t *testing.T, path string, want os.FileMode) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat: %v", err)
+	}
+	if info.Mode().Perm() != want {
+		t.Fatalf("%s: expected mode %04o, got %04o", path, want, info.Mode().Perm())
+	}
+	return info
+}
+
+func TestBackupRestoresExactRows(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	existingDir := filepath.Join(dir, "shared")
-	if err := os.MkdirAll(existingDir, 0755); err != nil {
-		t.Fatalf("mkdir shared: %v", err)
-	}
-	if err := os.Chmod(existingDir, 0755); err != nil {
-		t.Fatalf("chmod shared: %v", err)
-	}
-	sharedDB := filepath.Join(existingDir, "shared.db")
-	sharedSt, err := Open(ctx, sharedDB)
-	if err != nil {
-		t.Fatalf("Open shared: %v", err)
-	}
-	_ = sharedSt.Close()
-	if info, err := os.Stat(existingDir); err != nil || info.Mode().Perm() != 0755 {
-		t.Fatalf("expected existing parent dir mode 0755 preserved, got %04o err=%v", info.Mode().Perm(), err)
-	}
+	dbPath := filepath.Join(dir, "state?a#b%41", "fleetinator.db")
+	st := openStore(t, dbPath)
 
-	dbPath := filepath.Join(dir, "state", "fleetinator.db")
-	st, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-
-	if info, err := os.Stat(filepath.Dir(dbPath)); err != nil || info.Mode().Perm() != 0700 {
-		t.Fatalf("expected newly created state dir mode 0700, got %04o err=%v", info.Mode().Perm(), err)
-	}
-	if info, err := os.Stat(dbPath); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected db file mode 0600, got %04o err=%v", info.Mode().Perm(), err)
+	requireMode(t, filepath.Dir(dbPath), 0700)
+	if info := requireMode(t, dbPath, 0600); info.Size() == 0 {
+		t.Fatal("expected a newly opened database to be non-empty")
 	}
 	var syncMode int
-	if err := st.db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode); err != nil {
-		t.Fatalf("query synchronous pragma: %v", err)
-	}
-	if syncMode != 2 {
-		t.Fatalf("expected PRAGMA synchronous=FULL (2), got %d", syncMode)
+	if err := st.db.QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil || syncMode != 2 {
+		t.Fatalf("expected synchronous=FULL (2), got %d err=%v", syncMode, err)
 	}
 
-	now := time.Now().UTC()
-	if err := st.InsertReservation(ctx, Reservation{
-		ID:        "res-1",
-		Host:      "mac-1",
-		Pool:      "scaleset:mobilyze-macos",
-		Resources: ResourceVector{CPUCores: 4, MemGB: 16, SlotKind: "ci-macos"},
-		State:     ReservationActive,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("InsertReservation: %v", err)
+	want := []string{"checkpointed", "wal only"}
+	for _, stmt := range []string{
+		`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`INSERT INTO notes(body) VALUES ('checkpointed')`,
+		`PRAGMA wal_checkpoint(TRUNCATE)`,
+		`INSERT INTO notes(body) VALUES ('wal only')`,
+	} {
+		if _, err := st.db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if info := requireMode(t, dbPath+"-wal", 0600); info.Size() == 0 {
+		t.Fatal("expected the last insert to remain in the WAL")
+	}
+	requireMode(t, dbPath+"-shm", 0600)
+
+	backupDir := filepath.Join(dir, "backups")
+	if err := os.Mkdir(backupDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	backupPath := filepath.Join(backupDir, "fleet?1.db")
+	if err := st.Backup(ctx, backupPath); err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	info := requireMode(t, backupPath, 0600)
+	if nlink := info.Sys().(*syscall.Stat_t).Nlink; nlink != 1 {
+		t.Fatalf("expected one link to the backup, got %d", nlink)
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected only the published backup, got %v err=%v", entries, err)
 	}
 
-	w1 := Worker{
-		ID:            "wrk-1",
-		ReservationID: "res-1",
-		Host:          "mac-1",
-		SlotKind:      "ci-macos",
-		SlotIndex:     1,
-		SlotName:      "mac-1-slot-1",
-		RunnerName:    "mac-1-slot-1-a1",
-		BootID:        "boot-1",
-		State:         WorkerRunning,
-		StartedAt:     now,
-		LastSeenAt:    now,
+	raw, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
 	}
-	if err := st.InsertWorker(ctx, w1); err != nil {
-		t.Fatalf("InsertWorker w1: %v", err)
+	restoredPath := filepath.Join(dir, "restored.db")
+	if err := os.WriteFile(restoredPath, raw, 0600); err != nil {
+		t.Fatalf("write restored db: %v", err)
+	}
+	restored, err := OpenExisting(ctx, restoredPath)
+	if err != nil {
+		t.Fatalf("OpenExisting: %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+	if got := readNotes(t, restored); !slices.Equal(got, want) {
+		t.Fatalf("expected restored rows %q, got %q", want, got)
+	}
+}
+
+func TestBackupRejectsUnsafeDestinations(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fleetinator.db")
+	st := openStore(t, dbPath)
+
+	for _, name := range []string{"existing.db", "wal.db-wal", "shm.db-shm", "journal.db-journal"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "absent.db"), filepath.Join(dir, "link.db")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
 	}
 
-	wDup := w1
-	wDup.ID = "wrk-2"
-	wDup.State = WorkerUnknown
-	if err := st.InsertWorker(ctx, wDup); err == nil {
-		t.Fatal("expected partial unique index to reject second active/unknown worker on same slot")
-	}
-
-	wExited := w1
-	wExited.ID = "wrk-exited"
-	wExited.State = WorkerExited
-	if err := st.InsertWorker(ctx, wExited); err != nil {
-		t.Fatalf("expected exited worker on same slot to be allowed, got: %v", err)
-	}
-
-	if err := st.InsertAssignment(ctx, Assignment{
-		ID:             "asgn-1",
-		IdempotencyKey: "ci:1:uuid-1",
-		Kind:           KindCI,
-		Caller:         "scaleset",
-		OwnerID:        "1:uuid-1",
-		Host:           "mac-1",
-		ReservationID:  "res-1",
-		WorkerID:       "wrk-1",
-		Priority:       2,
-		Lifecycle:      "worker-exit",
-		State:          "active",
-		CreatedAt:      now,
-		HeartbeatAt:    now,
-	}); err != nil {
-		t.Fatalf("InsertAssignment: %v", err)
-	}
-
-	for _, forbidden := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		if _, err := st.Backup(ctx, forbidden, true); err == nil {
-			t.Fatalf("expected Backup to reject overwriting %s", forbidden)
+	for _, dest := range []string{
+		dbPath,
+		filepath.Join(dir, "existing.db"),
+		filepath.Join(dir, "link.db"),
+		filepath.Join(dir, "wal.db"),
+		filepath.Join(dir, "shm.db"),
+		filepath.Join(dir, "journal.db"),
+		filepath.Join(dir, "new.db-wal"),
+		filepath.Join(dir, "new.db-WAL"),
+		filepath.Join(dir, "new.db-shm"),
+		filepath.Join(dir, "new.db-journal"),
+		filepath.Join(dir, "missing", "new.db"),
+		"",
+		dir + "/",
+		dir + "/.",
+		dir + "/..",
+	} {
+		if err := st.Backup(ctx, dest); err == nil {
+			t.Errorf("expected Backup to reject %q", dest)
 		}
 	}
 
-	backupPath := filepath.Join(dir, "backup", "fleetinator-backup.db")
-	counts, err := st.Backup(ctx, backupPath, true)
-	if err != nil {
+	after, err := os.ReadDir(dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("expected rejected backups to leave no files, before=%v after=%v err=%v", before, after, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "existing.db")); err != nil || string(raw) != "keep" {
+		t.Fatalf("expected the existing destination to be unchanged, got %q err=%v", raw, err)
+	}
+}
+
+func TestPathsResolveSymlinkParentLikeTheKernel(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "real", "nested"), 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real", "nested"), filepath.Join(dir, "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	t.Chdir(dir)
+
+	st := openStore(t, "link/../fleet.db")
+	requireMode(t, filepath.Join(dir, "real", "fleet.db"), 0600)
+	if err := st.Backup(ctx, dir+"/link/../backup.db"); err != nil {
 		t.Fatalf("Backup: %v", err)
 	}
-	if counts.ActiveReservations != 1 || counts.ActiveWorkers != 1 || counts.ActiveAssignments != 1 {
-		t.Fatalf("unexpected backup counts: %+v", counts)
+	requireMode(t, filepath.Join(dir, "real", "backup.db"), 0600)
+	for _, name := range []string{"fleet.db", "backup.db"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected no %s at the lexically cleaned path, err=%v", name, err)
+		}
 	}
-	if info, err := os.Stat(backupPath); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected backup mode 0600, got %04o err=%v", info.Mode().Perm(), err)
+	existing, err := OpenExisting(ctx, "link/../backup.db")
+	if err != nil {
+		t.Fatalf("OpenExisting: %v", err)
+	}
+	_ = existing.Close()
+}
+
+func TestOpenRejectsUnsafeFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+
+	for _, name := range []string{"valid.db", "linked.db", "sidecar.db"} {
+		st, err := Open(ctx, path(name))
+		if err != nil {
+			t.Fatalf("Open %s: %v", name, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close %s: %v", name, err)
+		}
+	}
+	if err := os.WriteFile(path("empty.db"), nil, 0600); err != nil {
+		t.Fatalf("write empty: %v", err)
+	}
+	if err := os.Link(path("linked.db"), path("linked-alias.db")); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if err := os.Symlink(path("valid.db"), path("symlink.db")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := os.Symlink(path("valid.db"), path("sidecar.db-wal")); err != nil {
+		t.Fatalf("symlink sidecar: %v", err)
+	}
+	if err := os.Mkdir(path("dir.db"), 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
 	}
 
-	missingPath := filepath.Join(dir, "missing.db")
-	if _, err := OpenExisting(ctx, missingPath); err == nil {
-		t.Fatal("expected OpenExisting to fail on missing db")
+	for _, name := range []string{"missing.db", "empty.db", "linked.db", "symlink.db", "dir.db"} {
+		if st, err := OpenExisting(ctx, path(name)); err == nil {
+			_ = st.Close()
+			t.Errorf("expected OpenExisting to reject %s", name)
+		}
 	}
-	if _, err := openDB(ctx, missingPath, false); err == nil {
-		t.Fatal("expected openDB(create=false) to fail without creating missing db")
+	if _, err := os.Lstat(path("missing.db")); !os.IsNotExist(err) {
+		t.Errorf("expected OpenExisting not to create missing.db, err=%v", err)
 	}
-	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
-		t.Fatalf("expected missing db not to be created, stat err=%v", err)
+	for _, name := range []string{"linked.db", "symlink.db", "sidecar.db", "dir.db"} {
+		if st, err := Open(ctx, path(name)); err == nil {
+			_ = st.Close()
+			t.Errorf("expected Open to reject %s", name)
+		}
 	}
 }

@@ -64,25 +64,35 @@ func TestBearerTokenTransportEndpointAndSanitization(t *testing.T) {
 		t.Fatalf("expected case-insensitive bearer token, got ok=%v tok=%q", ok, tok)
 	}
 
-	if err := ValidateTokenTransport("https://x11.example.test:8325"); err != nil {
-		t.Fatalf("expected https to pass: %v", err)
+	for base, want := range map[string]string{
+		"https://x11.example.test:8325":                "https://x11.example.test:8325/v1/telemetry/linux-1",
+		"https://x11.example.test:8325/proxy?k=1#frag": "https://x11.example.test:8325/proxy/v1/telemetry/linux-1?k=1",
+		"http://127.0.0.1:8325":                        "http://127.0.0.1:8325/v1/telemetry/linux-1",
+		"http://[::1]:8325/":                           "http://[::1]:8325/v1/telemetry/linux-1",
+	} {
+		got, err := BuildAuthenticatedEndpointURL(base, "v1", "telemetry", "linux-1")
+		if err != nil || got != want {
+			t.Fatalf("BuildAuthenticatedEndpointURL(%q) = %q, %v; want %q", base, got, err, want)
+		}
 	}
-	if err := ValidateTokenTransport("http://127.0.0.1:8325"); err != nil {
-		t.Fatalf("expected loopback http to pass: %v", err)
-	}
-	if err := ValidateTokenTransport("http://100.64.0.1:8325"); err == nil {
-		t.Fatal("expected remote http to be rejected")
-	}
-	if err := ValidateTokenTransport("https://user:topsecret@example.test/%ZZ"); err == nil || strings.Contains(err.Error(), "topsecret") {
-		t.Fatalf("expected parse error without credentials, got %v", err)
-	}
-
-	endpoint, err := BuildEndpointURL("https://x11.example.test:8325/proxy?k=1#frag", "v1", "telemetry", "linux-1")
-	if err != nil {
-		t.Fatalf("BuildEndpointURL: %v", err)
-	}
-	if endpoint != "https://x11.example.test:8325/proxy/v1/telemetry/linux-1?k=1" {
-		t.Fatalf("unexpected endpoint URL: %q", endpoint)
+	for _, base := range []string{
+		"http://100.64.0.1:8325",
+		"http://localhost:8325",
+		"http://localhost.example.test:8325",
+		"https://",
+		"ftp://127.0.0.1",
+		"",
+		"https://user:topsecret@example.test",
+		"http://user:topsecret@127.0.0.1:8325",
+		"https://user:topsecret@example.test/%ZZ",
+	} {
+		got, err := BuildAuthenticatedEndpointURL(base, "v1", "status")
+		if err == nil {
+			t.Fatalf("expected %q to be rejected, got %q", base, got)
+		}
+		if strings.Contains(err.Error(), "topsecret") {
+			t.Fatalf("expected an error without credentials, got %v", err)
+		}
 	}
 
 	redacted := RedactURL("https://user:pass@x11.example.test:8325/v1/status?token=abc#frag")

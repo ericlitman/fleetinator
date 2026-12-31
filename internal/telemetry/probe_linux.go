@@ -16,7 +16,7 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		rep.BootID = strings.TrimSpace(string(raw))
 	}
 	if used, ok := c.sampleLinuxCPU(ctx); ok {
-		rep.CPUUsedPercent = used
+		rep.CPUUsedPercent = &used
 	}
 	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
 		fields := strings.Fields(string(raw))
@@ -27,15 +27,11 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		}
 	}
 	if totalGB, availGB, ok := readLinuxMem(); ok {
-		rep.MemTotalGB = totalGB
-		rep.MemAvailGB = availGB
-		if totalGB > 0 {
-			rep.MemAvailRatio = availGB / totalGB
-		}
+		ratio := availGB / totalGB
+		rep.MemTotalGB = &totalGB
+		rep.MemAvailGB = &availGB
+		rep.MemAvailRatio = &ratio
 	}
-	rep.Pressure.CPU = readLinuxPSI("/proc/pressure/cpu")
-	rep.Pressure.Memory = readLinuxPSI("/proc/pressure/memory")
-	rep.Pressure.IO = readLinuxPSI("/proc/pressure/io")
 }
 
 func cpuUsedPercent(prev, curr cpuSample) (float64, bool) {
@@ -61,12 +57,10 @@ func (c *Collector) sampleLinuxCPU(ctx context.Context) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	c.mu.Lock()
 	prev := c.prevCPU
 	hadPrev := c.hasPrevCPU
 	c.prevCPU = sample
 	c.hasPrevCPU = true
-	c.mu.Unlock()
 
 	if hadPrev {
 		return cpuUsedPercent(prev, sample)
@@ -83,10 +77,7 @@ func (c *Collector) sampleLinuxCPU(ctx context.Context) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	c.mu.Lock()
 	c.prevCPU = second
-	c.hasPrevCPU = true
-	c.mu.Unlock()
 	return cpuUsedPercent(sample, second)
 }
 
@@ -134,6 +125,7 @@ func readLinuxMem() (totalGB, availGB float64, ok bool) {
 	}
 	defer func() { _ = f.Close() }()
 	var totalKB, availKB uint64
+	hasAvail := false
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -149,39 +141,11 @@ func readLinuxMem() (totalGB, availGB float64, ok bool) {
 			totalKB = val
 		case "MemAvailable:":
 			availKB = val
+			hasAvail = true
 		}
 	}
-	if totalKB == 0 {
+	if totalKB == 0 || !hasAvail {
 		return 0, 0, false
 	}
 	return float64(totalKB) / (1024 * 1024), float64(availKB) / (1024 * 1024), true
-}
-
-func readLinuxPSI(path string) PressureLevel {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return PressureUnknown
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if !strings.HasPrefix(line, "some ") {
-			continue
-		}
-		for _, field := range strings.Fields(line) {
-			if v, ok := strings.CutPrefix(field, "avg10="); ok {
-				f, err := strconv.ParseFloat(v, 64)
-				if err != nil {
-					return PressureUnknown
-				}
-				switch {
-				case f >= 50:
-					return PressureSevere
-				case f >= 15:
-					return PressureElevated
-				default:
-					return PressureNormal
-				}
-			}
-		}
-	}
-	return PressureUnknown
 }
