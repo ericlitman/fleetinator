@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +26,7 @@ type Collector struct {
 	ExtraDisks    []string
 	T3URL         string
 	WorkersSource func() []WorkerHeartbeat
+	mu            sync.Mutex
 	prevCPU       cpuSample
 	hasPrevCPU    bool
 }
@@ -46,31 +48,73 @@ func (c *Collector) Collect(ctx context.Context) HostReport {
 		SampledAt: time.Now().UTC(),
 		CPUCores:  runtime.NumCPU(),
 		Pressure: Pressure{
-			CPU:    PressureNormal,
-			Memory: PressureNormal,
-			IO:     PressureNormal,
-			Disk:   PressureNormal,
+			CPU:    PressureUnknown,
+			Memory: PressureUnknown,
+			IO:     PressureUnknown,
+			Disk:   PressureUnknown,
 		},
 	}
 
-	c.collectOS(ctx, &rep)
-	rep.Disks = collectDisks(home, c.ExtraDisks)
-	for _, d := range rep.Disks {
-		if d.FreeGB < 40 {
-			rep.Pressure.Disk = PressureSevere
-		} else if d.FreeGB < 80 && rep.Pressure.Disk == PressureNormal {
-			rep.Pressure.Disk = PressureElevated
+	var (
+		wg      sync.WaitGroup
+		disks   []DiskVolume
+		holders []HeavySlotHolder
+		t3      T3Status
+		docker  DockerStatus
+		simlock *SimlockStatus
+		shm     *ShmStatus
+	)
+
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		c.collectOS(ctx, &rep)
+	}()
+	go func() {
+		defer wg.Done()
+		disks = collectDisks(home, c.ExtraDisks)
+	}()
+	go func() {
+		defer wg.Done()
+		holders, _ = ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
+	}()
+	go func() {
+		defer wg.Done()
+		t3 = collectT3(ctx, home, c.T3URL)
+	}()
+	go func() {
+		defer wg.Done()
+		docker = collectDocker(ctx)
+	}()
+	if runtime.GOOS == "darwin" {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			simlock = collectSimlock(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			shm = collectShm(ctx)
+		}()
+	}
+	wg.Wait()
+
+	rep.Disks = disks
+	if len(rep.Disks) > 0 {
+		rep.Pressure.Disk = PressureNormal
+		for _, d := range rep.Disks {
+			if d.FreeGB < 40 {
+				rep.Pressure.Disk = PressureSevere
+			} else if d.FreeGB < 80 && rep.Pressure.Disk == PressureNormal {
+				rep.Pressure.Disk = PressureElevated
+			}
 		}
 	}
-
-	holders, _ := ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
 	rep.HeavySlotHolders = holders
-	rep.T3 = collectT3(ctx, home, c.T3URL)
-	rep.Docker = collectDocker(ctx)
-	if runtime.GOOS == "darwin" {
-		rep.Simlock = collectSimlock(ctx)
-		rep.Shm = collectShm(ctx)
-	}
+	rep.T3 = t3
+	rep.Docker = docker
+	rep.Simlock = simlock
+	rep.Shm = shm
 	if c.WorkersSource != nil {
 		rep.Workers = c.WorkersSource()
 	}

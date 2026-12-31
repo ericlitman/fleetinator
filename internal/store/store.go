@@ -106,6 +106,7 @@ type Counts struct {
 }
 
 type Store struct {
+	path    string
 	db      *sql.DB
 	writeMu sync.Mutex
 }
@@ -186,10 +187,47 @@ CREATE TABLE IF NOT EXISTS host_drains (
 `
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, fmt.Errorf("create db dir: %w", err)
+	return openDB(ctx, path, true)
+}
+
+func OpenExisting(ctx context.Context, path string) (*Store, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat source db %s: %w", path, err)
 	}
-	db, err := sql.Open("sqlite", path)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("source db %s must be a regular file", path)
+	}
+	return openDB(ctx, path, false)
+}
+
+func openDB(ctx context.Context, path string, create bool) (*Store, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	dir := filepath.Dir(absPath)
+	if create {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			return nil, fmt.Errorf("chmod db dir: %w", err)
+		}
+		f, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return nil, fmt.Errorf("prepare db file: %w", err)
+		}
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("chmod db file: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	db, err := sql.Open("sqlite", absPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -200,7 +238,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA foreign_keys=ON;",
 		"PRAGMA busy_timeout=5000;",
-		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA synchronous=FULL;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.ExecContext(ctx, p); err != nil {
@@ -208,11 +246,19 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("init schema: %w", err)
+	if create {
+		if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("init schema: %w", err)
+		}
 	}
-	return &Store{db: db}, nil
+	for _, sidecar := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
+		if err := os.Chmod(sidecar, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			_ = db.Close()
+			return nil, fmt.Errorf("chmod %s: %w", sidecar, err)
+		}
+	}
+	return &Store{path: absPath, db: db}, nil
 }
 
 func (s *Store) Close() error {
@@ -310,27 +356,88 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	return c, nil
 }
 
-func (s *Store) Backup(ctx context.Context, destPath string) error {
-	if err := os.MkdirAll(filepath.Dir(destPath), 0700); err != nil {
-		return fmt.Errorf("create backup dir: %w", err)
+func sameTargetPath(srcPath, destPath string) (bool, error) {
+	absSrc, err := filepath.Abs(srcPath)
+	if err != nil {
+		return false, err
 	}
-	tmpPath := destPath + ".tmp"
-	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("clean stale backup tmp: %w", err)
+	absDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return false, err
 	}
+	if filepath.Clean(absSrc) == filepath.Clean(absDest) {
+		return true, nil
+	}
+	if resolvedSrc, err := filepath.EvalSymlinks(absSrc); err == nil {
+		if resolvedDest, err := filepath.EvalSymlinks(absDest); err == nil && resolvedSrc == resolvedDest {
+			return true, nil
+		}
+	}
+	srcInfo, srcErr := os.Stat(absSrc)
+	destInfo, destErr := os.Stat(absDest)
+	if srcErr == nil && destErr == nil && os.SameFile(srcInfo, destInfo) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *Store) Backup(ctx context.Context, destPath string, verify bool) (Counts, error) {
+	absDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return Counts{}, fmt.Errorf("resolve backup path: %w", err)
+	}
+	same, err := sameTargetPath(s.path, absDest)
+	if err != nil {
+		return Counts{}, err
+	}
+	if same {
+		return Counts{}, errors.New("backup destination must not be the live source database")
+	}
+	if info, err := os.Stat(absDest); err == nil {
+		if info.IsDir() {
+			return Counts{}, fmt.Errorf("backup destination %s is a directory", destPath)
+		}
+		if _, walErr := os.Stat(absDest + "-wal"); walErr == nil {
+			return Counts{}, fmt.Errorf("backup destination %s has an active WAL file; refusing to replace a live SQLite database", destPath)
+		}
+		if _, shmErr := os.Stat(absDest + "-shm"); shmErr == nil {
+			return Counts{}, fmt.Errorf("backup destination %s has an active SHM file; refusing to replace a live SQLite database", destPath)
+		}
+	}
+
+	destDir := filepath.Dir(absDest)
+	if err := os.MkdirAll(destDir, 0700); err != nil {
+		return Counts{}, fmt.Errorf("create backup dir: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(destDir, ".fleetinator-backup-*")
+	if err != nil {
+		return Counts{}, fmt.Errorf("create staging backup dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tmpPath := filepath.Join(tmpDir, "snapshot.db")
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("vacuum into backup: %w", err)
+		return Counts{}, fmt.Errorf("vacuum into backup: %w", err)
 	}
 	if err := os.Chmod(tmpPath, 0600); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+		return Counts{}, err
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+
+	var counts Counts
+	if verify {
+		counts, err = VerifyBackup(ctx, tmpPath)
+		if err != nil {
+			return Counts{}, fmt.Errorf("backup verification failed: %w", err)
+		}
 	}
-	return nil
+	if err := os.Rename(tmpPath, absDest); err != nil {
+		return Counts{}, err
+	}
+	if df, err := os.Open(destDir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return counts, nil
 }
 
 func VerifyBackup(ctx context.Context, backupPath string) (Counts, error) {

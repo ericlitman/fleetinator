@@ -40,10 +40,14 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 	}
 
 	switch sysctlString(ctx, "kern.memorystatus_vm_pressure_level") {
-	case "4":
-		rep.Pressure.Memory = PressureSevere
+	case "1":
+		rep.Pressure.Memory = PressureNormal
 	case "2":
 		rep.Pressure.Memory = PressureElevated
+	case "4":
+		rep.Pressure.Memory = PressureSevere
+	default:
+		rep.Pressure.Memory = PressureUnknown
 	}
 
 	if used, ok := readDarwinCPUUsed(ctx); ok {

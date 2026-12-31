@@ -30,6 +30,11 @@ func TestCacheFreshnessTransitions(t *testing.T) {
 	if _, state := cache.Get("linux-1"); state != FreshnessSilent {
 		t.Fatalf("expected silent at 65s, got %s", state)
 	}
+
+	cache.Delete("linux-1")
+	if _, state := cache.Get("linux-1"); state != FreshnessMissing {
+		t.Fatalf("expected missing after Delete, got %s", state)
+	}
 }
 
 func TestPollShhwitchAccepts503DegradedPayload(t *testing.T) {

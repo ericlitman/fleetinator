@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,13 +11,27 @@ import (
 func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "fleetinator.db")
+	dbPath := filepath.Join(dir, "state", "fleetinator.db")
 
 	st, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
+
+	if info, err := os.Stat(filepath.Dir(dbPath)); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("expected state dir mode 0700, got %v err=%v", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(dbPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected db file mode 0600, got %v err=%v", info.Mode().Perm(), err)
+	}
+	var syncMode int
+	if err := st.db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("query synchronous pragma: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("expected PRAGMA synchronous=FULL (2), got %d", syncMode)
+	}
 
 	now := time.Now().UTC()
 	if err := st.InsertReservation(ctx, Reservation{
@@ -80,16 +95,23 @@ func TestActiveWorkerSlotUniqueIndexAndBackupRestore(t *testing.T) {
 		t.Fatalf("InsertAssignment: %v", err)
 	}
 
-	backupPath := filepath.Join(dir, "backup", "fleetinator-backup.db")
-	if err := st.Backup(ctx, backupPath); err != nil {
-		t.Fatalf("Backup: %v", err)
+	if _, err := st.Backup(ctx, dbPath, true); err == nil {
+		t.Fatal("expected Backup to reject overwriting source db")
 	}
 
-	counts, err := VerifyBackup(ctx, backupPath)
+	backupPath := filepath.Join(dir, "backup", "fleetinator-backup.db")
+	counts, err := st.Backup(ctx, backupPath, true)
 	if err != nil {
-		t.Fatalf("VerifyBackup: %v", err)
+		t.Fatalf("Backup: %v", err)
 	}
 	if counts.ActiveReservations != 1 || counts.ActiveWorkers != 1 || counts.ActiveAssignments != 1 {
 		t.Fatalf("unexpected backup counts: %+v", counts)
+	}
+	if info, err := os.Stat(backupPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected backup mode 0600, got %v err=%v", info.Mode().Perm(), err)
+	}
+
+	if _, err := OpenExisting(ctx, filepath.Join(dir, "missing.db")); err == nil {
+		t.Fatal("expected OpenExisting to fail on missing db")
 	}
 }

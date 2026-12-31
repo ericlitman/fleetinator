@@ -8,26 +8,15 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
-func (c *Collector) collectOS(_ context.Context, rep *HostReport) {
+func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 	if raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
 		rep.BootID = strings.TrimSpace(string(raw))
 	}
-	if sample, ok := readLinuxCPU(); ok {
-		if c.hasPrevCPU && sample.total > c.prevCPU.total {
-			dTotal := float64(sample.total - c.prevCPU.total)
-			dIdle := float64(sample.idle - c.prevCPU.idle)
-			used := (1.0 - dIdle/dTotal) * 100.0
-			if used < 0 {
-				used = 0
-			} else if used > 100 {
-				used = 100
-			}
-			rep.CPUUsedPercent = used
-		}
-		c.prevCPU = sample
-		c.hasPrevCPU = true
+	if used, ok := c.sampleLinuxCPU(ctx); ok {
+		rep.CPUUsedPercent = used
 	}
 	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
 		fields := strings.Fields(string(raw))
@@ -49,22 +38,66 @@ func (c *Collector) collectOS(_ context.Context, rep *HostReport) {
 	rep.Pressure.IO = readLinuxPSI("/proc/pressure/io")
 }
 
-func readLinuxCPU() (cpuSample, bool) {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return cpuSample{}, false
+func cpuUsedPercent(prev, curr cpuSample) (float64, bool) {
+	if curr.total <= prev.total {
+		return 0, false
 	}
-	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return cpuSample{}, false
+	dTotal := float64(curr.total - prev.total)
+	var dIdle float64
+	if curr.idle >= prev.idle {
+		dIdle = float64(curr.idle - prev.idle)
 	}
-	fields := strings.Fields(sc.Text())
+	used := (1.0 - dIdle/dTotal) * 100.0
+	if used < 0 {
+		used = 0
+	} else if used > 100 {
+		used = 100
+	}
+	return used, true
+}
+
+func (c *Collector) sampleLinuxCPU(ctx context.Context) (float64, bool) {
+	sample, ok := readLinuxCPU()
+	if !ok {
+		return 0, false
+	}
+	c.mu.Lock()
+	prev := c.prevCPU
+	hadPrev := c.hasPrevCPU
+	c.prevCPU = sample
+	c.hasPrevCPU = true
+	c.mu.Unlock()
+
+	if hadPrev {
+		return cpuUsedPercent(prev, sample)
+	}
+
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, false
+	case <-timer.C:
+	}
+	second, ok := readLinuxCPU()
+	if !ok {
+		return 0, false
+	}
+	c.mu.Lock()
+	c.prevCPU = second
+	c.hasPrevCPU = true
+	c.mu.Unlock()
+	return cpuUsedPercent(sample, second)
+}
+
+func parseLinuxCPULine(line string) (cpuSample, bool) {
+	fields := strings.Fields(line)
 	if len(fields) < 5 || fields[0] != "cpu" {
 		return cpuSample{}, false
 	}
+	limit := min(len(fields), 9)
 	var total, idle uint64
-	for i := 1; i < len(fields); i++ {
+	for i := 1; i < limit; i++ {
 		v, err := strconv.ParseUint(fields[i], 10, 64)
 		if err != nil {
 			continue
@@ -75,6 +108,19 @@ func readLinuxCPU() (cpuSample, bool) {
 		}
 	}
 	return cpuSample{idle: idle, total: total}, total > 0
+}
+
+func readLinuxCPU() (cpuSample, bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return cpuSample{}, false
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return cpuSample{}, false
+	}
+	return parseLinuxCPULine(sc.Text())
 }
 
 func readLinuxMem() (totalGB, availGB float64, ok bool) {
@@ -110,7 +156,7 @@ func readLinuxMem() (totalGB, availGB float64, ok bool) {
 func readLinuxPSI(path string) PressureLevel {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return PressureNormal
+		return PressureUnknown
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if !strings.HasPrefix(line, "some ") {
@@ -120,7 +166,7 @@ func readLinuxPSI(path string) PressureLevel {
 			if v, ok := strings.CutPrefix(field, "avg10="); ok {
 				f, err := strconv.ParseFloat(v, 64)
 				if err != nil {
-					return PressureNormal
+					return PressureUnknown
 				}
 				switch {
 				case f >= 50:
@@ -133,5 +179,5 @@ func readLinuxPSI(path string) PressureLevel {
 			}
 		}
 	}
-	return PressureNormal
+	return PressureUnknown
 }

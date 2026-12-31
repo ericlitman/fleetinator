@@ -23,18 +23,20 @@ type Config struct {
 	HostsPath   string
 	TokensPath  string
 	ShhwitchURL string
-	GraceWindow time.Duration
+	GraceWindow *time.Duration
 	Now         func() time.Time
 	Logger      *slog.Logger
 }
 
 type Server struct {
-	cfg       Config
-	store     *store.Store
-	cache     *telemetry.Cache
-	startedAt time.Time
-	now       func() time.Time
-	log       *slog.Logger
+	cfg         Config
+	graceWindow time.Duration
+	enforceAuth bool
+	store       *store.Store
+	cache       *telemetry.Cache
+	startedAt   time.Time
+	now         func() time.Time
+	log         *slog.Logger
 
 	mu     sync.RWMutex
 	reg    registry.Registry
@@ -45,8 +47,12 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.GraceWindow == 0 {
-		cfg.GraceWindow = DefaultGraceWindow
+	grace := DefaultGraceWindow
+	if cfg.GraceWindow != nil {
+		if *cfg.GraceWindow < 0 {
+			return nil, errors.New("grace window must be >= 0")
+		}
+		grace = *cfg.GraceWindow
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -63,14 +69,16 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 		cache = telemetry.NewCache(cfg.Now)
 	}
 	return &Server{
-		cfg:       cfg,
-		store:     st,
-		cache:     cache,
-		startedAt: cfg.Now().UTC(),
-		now:       cfg.Now,
-		log:       cfg.Logger,
-		reg:       reg,
-		tokens:    tokens,
+		cfg:         cfg,
+		graceWindow: grace,
+		enforceAuth: cfg.TokensPath != "",
+		store:       st,
+		cache:       cache,
+		startedAt:   cfg.Now(),
+		now:         cfg.Now,
+		log:         cfg.Logger,
+		reg:         reg,
+		tokens:      tokens,
 	}, nil
 }
 
@@ -84,8 +92,15 @@ func (s *Server) Reload() error {
 		return err
 	}
 	s.mu.Lock()
+	prev := s.reg
 	s.reg = reg
 	s.tokens = tokens
+	for _, oldHost := range prev.Hosts {
+		nextHost, exists := reg.Host(oldHost.Host)
+		if !exists || nextHost.OS != oldHost.OS || nextHost.EnvironmentID != oldHost.EnvironmentID {
+			s.cache.Delete(oldHost.Host)
+		}
+	}
 	s.mu.Unlock()
 	s.log.Info("reloaded hosts registry", "hosts", len(reg.Hosts))
 	return nil
@@ -135,7 +150,28 @@ type StatusResponse struct {
 }
 
 func (s *Server) inGraceWindow(now time.Time) bool {
-	return now.Sub(s.startedAt) < s.cfg.GraceWindow
+	return now.Sub(s.startedAt) < s.graceWindow
+}
+
+func (s *Server) authorizeAny(r *http.Request) bool {
+	s.mu.RLock()
+	enforce := s.enforceAuth
+	tokens := s.tokens
+	s.mu.RUnlock()
+	if !enforce {
+		return true
+	}
+	presented, ok := auth.BearerToken(r)
+	if !ok || presented == "" {
+		return false
+	}
+	matched := false
+	for _, expected := range tokens {
+		if auth.ConstantTimeEqual(presented, expected) {
+			matched = true
+		}
+	}
+	return matched
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -148,11 +184,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "unhealthy", "error": err.Error()})
 		return
 	}
-	now := s.now().UTC()
+	now := s.now()
 	reg := s.Registry()
 	resp := HealthResponse{
 		Status:            "ok",
-		StartedAt:         s.startedAt,
+		StartedAt:         s.startedAt.UTC(),
 		InGraceWindow:     s.inGraceWindow(now),
 		ConfiguredHosts:   len(reg.Hosts),
 		ShhwitchReachable: s.cache.Shhwitch().Reachable,
@@ -175,12 +211,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAny(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 	counts, err := s.store.Counts(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	now := s.now().UTC()
+	now := s.now()
 	reg := s.Registry()
 	shh := s.cache.Shhwitch()
 	hosts := make([]HostStatus, 0, len(reg.Hosts))
@@ -191,7 +231,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if rec, fresh := s.cache.Get(cfg.Host); fresh != telemetry.FreshnessMissing {
 			rep := rec.Report
-			ts := rec.ReceivedAt
+			ts := rec.ReceivedAt.UTC()
 			hs.Freshness = fresh
 			hs.ReceivedAt = &ts
 			hs.Telemetry = &rep
@@ -203,7 +243,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		hosts = append(hosts, hs)
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		GeneratedAt:   now,
+		GeneratedAt:   now.UTC(),
 		InGraceWindow: s.inGraceWindow(now),
 		StoreCounts:   counts,
 		Shhwitch:      shh,
@@ -216,25 +256,36 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	_, known := s.reg.Host(host)
 	expectedToken := s.tokens[host]
-	enforceAuth := len(s.tokens) > 0
+	enforceAuth := s.enforceAuth
 	s.mu.RUnlock()
 
 	if !known {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("unknown host %q", host)})
 		return
 	}
+	var presented string
 	if enforceAuth {
-		presented, ok := auth.BearerToken(r)
+		var ok bool
+		presented, ok = auth.BearerToken(r)
 		if !ok || !auth.ConstantTimeEqual(presented, expectedToken) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 	}
 
-	var report telemetry.HostReport
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	var report *telemetry.HostReport
+	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&report); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid telemetry JSON: %v", err)})
+		return
+	}
+	if report == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid telemetry JSON: null payload"})
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid telemetry JSON: trailing data"})
 		return
 	}
 	if report.Host == "" {
@@ -247,7 +298,23 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if report.SampledAt.IsZero() {
 		report.SampledAt = s.now().UTC()
 	}
-	s.cache.Put(report)
+
+	s.mu.RLock()
+	_, stillKnown := s.reg.Host(host)
+	currentToken := s.tokens[host]
+	stillEnforce := s.enforceAuth
+	if !stillKnown {
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("unknown host %q", host)})
+		return
+	}
+	if stillEnforce && !auth.ConstantTimeEqual(presented, currentToken) {
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	s.cache.Put(*report)
+	s.mu.RUnlock()
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "host": host})
 }
 
@@ -256,6 +323,9 @@ func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 		Addr:              addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	errCh := make(chan error, 1)
 	go func() {

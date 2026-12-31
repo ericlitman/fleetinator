@@ -76,8 +76,30 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
 	}
 
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(body))
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(`null`))
+	req.Header.Set("Authorization", "bearer secret-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST null: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for null JSON, got %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(body+`{"extra":true}`))
 	req.Header.Set("Authorization", "Bearer secret-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST trailing JSON: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON, got %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "bearer secret-tok-1")
 	resp, err = ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("POST with auth: %v", err)
@@ -89,9 +111,23 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 
 	resp, err = ts.Client().Get(ts.URL + "/v1/status")
 	if err != nil {
+		t.Fatalf("unauth GET /v1/status: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /v1/status, got %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok-1")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated /v1/status, got %d", resp.StatusCode)
+	}
 	var status StatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 		t.Fatalf("decode status: %v", err)
@@ -108,5 +144,65 @@ func TestTelemetryAuthStatusAndSIGHUPReload(t *testing.T) {
 	}
 	if _, ok := srv.Registry().Host("linux-1"); !ok {
 		t.Fatal("expected prior good registry to remain active after failed reload")
+	}
+
+	replacedHosts := `{
+  "version": 1,
+  "hosts": [
+    {
+      "host": "linux-2",
+      "alwaysOn": true,
+      "weight": 100,
+      "os": "linux",
+      "singleCore": 2652,
+      "multiCore": 15182,
+      "totalCpuCores": 16,
+      "totalMemGb": 32,
+      "capacityUnits": 4,
+      "heavyRunSlots": 3
+    }
+  ]
+}`
+	if err := os.WriteFile(hostsPath, []byte(replacedHosts), 0600); err != nil {
+		t.Fatalf("write replaced hosts.json: %v", err)
+	}
+	if err := srv.Reload(); err != nil {
+		t.Fatalf("Reload replaced hosts: %v", err)
+	}
+	if _, fresh := srv.cache.Get("linux-1"); fresh != telemetry.FreshnessMissing {
+		t.Fatalf("expected removed host telemetry to be pruned, got %s", fresh)
+	}
+}
+
+func TestGraceWindowZeroAndNegative(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	hostsPath := filepath.Join(dir, "hosts.json")
+	if err := os.WriteFile(hostsPath, []byte(testHostsJSON), 0600); err != nil {
+		t.Fatalf("write hosts.json: %v", err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dir, "fleetinator.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	neg := -time.Second
+	if _, err := New(Config{HostsPath: hostsPath, GraceWindow: &neg}, st, nil); err == nil {
+		t.Fatal("expected negative grace window to fail")
+	}
+
+	zero := time.Duration(0)
+	now := time.Now()
+	srv, err := New(Config{
+		HostsPath:   hostsPath,
+		GraceWindow: &zero,
+		Now:         func() time.Time { return now },
+	}, st, nil)
+	if err != nil {
+		t.Fatalf("zero grace New: %v", err)
+	}
+	if srv.inGraceWindow(now) {
+		t.Fatal("expected zero grace window to be disabled immediately")
 	}
 }

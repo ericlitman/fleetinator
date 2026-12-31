@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,11 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if strings.TrimSpace(cfg.ServerURL) == "" {
 		return nil, errors.New("agent requires server URL")
+	}
+	if cfg.Token != "" {
+		if err := auth.ValidateTokenTransport(cfg.ServerURL); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = DefaultInterval
@@ -101,10 +107,10 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 	if err != nil {
 		return rep, fmt.Errorf("marshal telemetry: %w", err)
 	}
-	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/v1/telemetry/" + a.cfg.Host
+	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/v1/telemetry/" + url.PathEscape(a.cfg.Host)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return rep, err
+		return rep, errors.New(auth.SanitizeError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if a.cfg.Token != "" {
@@ -112,12 +118,12 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return rep, err
+		return rep, errors.New(auth.SanitizeError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return rep, fmt.Errorf("telemetry POST %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(resp.Body)
+		return rep, fmt.Errorf("telemetry POST %s returned %d: %s", auth.RedactURL(endpoint), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return rep, nil
 }
@@ -177,6 +183,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			Addr:              a.cfg.ListenAddr,
 			Handler:           a.Handler(),
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		}
 		go func() {
 			err := httpSrv.ListenAndServe()
@@ -192,9 +201,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 	}
 
-	if _, err := a.SendOnce(ctx); err != nil {
-		a.log.Warn("initial telemetry push failed", "host", a.cfg.Host, "err", err)
+	sendTick := func(label string) {
+		tickCtx, cancel := context.WithTimeout(ctx, a.cfg.Interval)
+		defer cancel()
+		if _, err := a.SendOnce(tickCtx); err != nil {
+			a.log.Warn(label, "host", a.cfg.Host, "err", err)
+		}
 	}
+
+	sendTick("initial telemetry push failed")
 	ticker := time.NewTicker(a.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -204,9 +219,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		case err := <-errCh:
 			return err
 		case <-ticker.C:
-			if _, err := a.SendOnce(ctx); err != nil {
-				a.log.Warn("telemetry push failed", "host", a.cfg.Host, "err", err)
-			}
+			sendTick("telemetry push failed")
 		}
 	}
 }

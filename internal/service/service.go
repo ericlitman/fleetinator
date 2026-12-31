@@ -92,6 +92,92 @@ func bootout(ctx context.Context, target string) error {
 	return fmt.Errorf("launchctl bootout: %s: %w", strings.TrimSpace(text), err)
 }
 
+func normalizeExecArgs(role Role, execArgs []string) ([]string, error) {
+	args := make([]string, 0, len(execArgs)+1)
+	if len(execArgs) == 0 || execArgs[0] != string(role) {
+		args = append(args, string(role))
+	}
+	args = append(args, execArgs...)
+
+	pathFlags := map[string]bool{
+		"--hosts":      true,
+		"--tokens":     true,
+		"--db":         true,
+		"--token-file": true,
+		"-hosts":       true,
+		"-tokens":      true,
+		"-db":          true,
+		"-token-file":  true,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if pathFlags[arg] && i+1 < len(args) {
+			abs, err := filepath.Abs(args[i+1])
+			if err != nil {
+				return nil, err
+			}
+			args[i+1] = abs
+			i++
+			continue
+		}
+		if flagName, val, ok := strings.Cut(arg, "="); ok && pathFlags[flagName] && val != "" {
+			abs, err := filepath.Abs(val)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = flagName + "=" + abs
+		}
+	}
+	return args, nil
+}
+
+func renderSystemdUnit(role Role, argv []string, workDir string) string {
+	quote := func(s string) string { return strconv.Quote(strings.NewReplacer("%", "%%", "$", "$$").Replace(s)) }
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = quote(a)
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "[Unit]\nDescription=fleetinator %s\nAfter=network-online.target\n[Service]\n", role)
+	if workDir != "" {
+		fmt.Fprintf(&body, "WorkingDirectory=%s\n", quote(workDir))
+	}
+	fmt.Fprintf(&body, "ExecStart=%s\n", strings.Join(quoted, " "))
+	if role == RoleServer {
+		body.WriteString("ExecReload=/bin/kill -HUP $MAINPID\n")
+	}
+	body.WriteString("Restart=on-failure\nRestartSec=3\n[Install]\nWantedBy=default.target\n")
+	return body.String()
+}
+
+func renderLaunchdPlist(label string, argv []string, logPath, workDir string) (string, error) {
+	var body strings.Builder
+	fmt.Fprintf(&body, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>%s</string>\n<key>ProgramArguments</key><array>", label)
+	for _, arg := range argv {
+		if err := writeXMLString(&body, arg); err != nil {
+			return "", err
+		}
+	}
+	body.WriteString("</array>\n")
+	if workDir != "" {
+		body.WriteString("<key>WorkingDirectory</key>")
+		if err := writeXMLString(&body, workDir); err != nil {
+			return "", err
+		}
+		body.WriteString("\n")
+	}
+	body.WriteString("<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>\n<key>StandardOutPath</key>")
+	if err := writeXMLString(&body, logPath); err != nil {
+		return "", err
+	}
+	body.WriteString("\n<key>StandardErrorPath</key>")
+	if err := writeXMLString(&body, logPath); err != nil {
+		return "", err
+	}
+	body.WriteString("\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n")
+	return body.String(), nil
+}
+
 func Manage(ctx context.Context, role Role, action string, execArgs []string) error {
 	label, unit, logFile, err := unitNames(role)
 	if err != nil {
@@ -127,7 +213,9 @@ func Manage(ctx context.Context, role Role, action string, execArgs []string) er
 		return runCommand(ctx, "systemctl", "--user", "restart", unit)
 	case "uninstall":
 		if mac {
-			_ = runCommand(ctx, "launchctl", "bootout", domain+"/"+label)
+			if err := bootout(ctx, domain+"/"+label); err != nil {
+				return err
+			}
 		} else if err := runCommand(ctx, "systemctl", "--user", "disable", "--now", unit); err != nil {
 			return err
 		}
@@ -143,40 +231,32 @@ func Manage(ctx context.Context, role Role, action string, execArgs []string) er
 		if err != nil {
 			return err
 		}
-		argv := append([]string{exe}, execArgs...)
-		var body strings.Builder
+		normalizedArgs, err := normalizeExecArgs(role, execArgs)
+		if err != nil {
+			return err
+		}
+		argv := append([]string{exe}, normalizedArgs...)
+		workDir, err := os.Getwd()
+		if err != nil {
+			workDir = home
+		}
+		var body string
 		if mac {
 			logPath := filepath.Join(home, "Library", "Logs", logFile)
 			if err := prepareLogFile(logPath); err != nil {
 				return err
 			}
-			fmt.Fprintf(&body, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>%s</string>\n<key>ProgramArguments</key><array>", label)
-			for _, arg := range argv {
-				if err := writeXMLString(&body, arg); err != nil {
-					return err
-				}
-			}
-			body.WriteString("</array>\n<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:</string></dict>\n<key>StandardOutPath</key>")
-			if err := writeXMLString(&body, logPath); err != nil {
+			body, err = renderLaunchdPlist(label, argv, logPath, workDir)
+			if err != nil {
 				return err
 			}
-			body.WriteString("\n<key>StandardErrorPath</key>")
-			if err := writeXMLString(&body, logPath); err != nil {
-				return err
-			}
-			body.WriteString("\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n")
 		} else {
-			quote := func(s string) string { return strconv.Quote(strings.NewReplacer("%", "%%", "$", "$$").Replace(s)) }
-			quoted := make([]string, len(argv))
-			for i, a := range argv {
-				quoted[i] = quote(a)
-			}
-			fmt.Fprintf(&body, "[Unit]\nDescription=fleetinator %s\nAfter=network-online.target\n[Service]\nExecStart=%s\nExecReload=/bin/kill -HUP $MAINPID\nRestart=on-failure\nRestartSec=3\n[Install]\nWantedBy=default.target\n", role, strings.Join(quoted, " "))
+			body = renderSystemdUnit(role, argv, workDir)
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return err
 		}
-		if err := atomicReplace(path, body.String()); err != nil {
+		if err := atomicReplace(path, body); err != nil {
 			return err
 		}
 		if mac {

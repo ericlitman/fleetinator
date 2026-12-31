@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/ericlitman/fleetinator/internal/auth"
 )
 
 const (
@@ -15,9 +17,14 @@ const (
 	SilentAfter = 60 * time.Second
 )
 
+type cachedEntry struct {
+	report     HostReport
+	receivedAt time.Time
+}
+
 type Cache struct {
 	mu       sync.RWMutex
-	reports  map[string]CachedReport
+	reports  map[string]cachedEntry
 	shhwitch ShhwitchSnapshot
 	now      func() time.Time
 }
@@ -27,7 +34,7 @@ func NewCache(now func() time.Time) *Cache {
 		now = time.Now
 	}
 	return &Cache{
-		reports: make(map[string]CachedReport),
+		reports: make(map[string]cachedEntry),
 		now:     now,
 	}
 }
@@ -35,9 +42,9 @@ func NewCache(now func() time.Time) *Cache {
 func (c *Cache) Put(report HostReport) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.reports[report.Host] = CachedReport{
-		Report:     report,
-		ReceivedAt: c.now().UTC(),
+	c.reports[report.Host] = cachedEntry{
+		report:     report,
+		receivedAt: c.now(),
 	}
 }
 
@@ -48,7 +55,26 @@ func (c *Cache) Get(host string) (CachedReport, Freshness) {
 	if !ok {
 		return CachedReport{}, FreshnessMissing
 	}
-	return rec, ClassifyFreshness(c.now().UTC().Sub(rec.ReceivedAt))
+	return CachedReport{
+		Report:     rec.report,
+		ReceivedAt: rec.receivedAt.UTC(),
+	}, ClassifyFreshness(c.now().Sub(rec.receivedAt))
+}
+
+func (c *Cache) Delete(host string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.reports, host)
+}
+
+func (c *Cache) Prune(keep map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for host := range c.reports {
+		if !keep[host] {
+			delete(c.reports, host)
+		}
+	}
 }
 
 func (c *Cache) All() map[string]CachedReport {
@@ -56,7 +82,10 @@ func (c *Cache) All() map[string]CachedReport {
 	defer c.mu.RUnlock()
 	out := make(map[string]CachedReport, len(c.reports))
 	for k, v := range c.reports {
-		out[k] = v
+		out[k] = CachedReport{
+			Report:     v.report,
+			ReceivedAt: v.receivedAt.UTC(),
+		}
 	}
 	return out
 }
@@ -88,13 +117,13 @@ func (c *Cache) PollShhwitchOnce(ctx context.Context, client *http.Client, healt
 	snap := ShhwitchSnapshot{PolledAt: c.now().UTC()}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
-		snap.Error = err.Error()
+		snap.Error = auth.SanitizeError(err)
 		c.SetShhwitch(snap)
 		return snap
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		snap.Error = err.Error()
+		snap.Error = auth.SanitizeError(err)
 		c.SetShhwitch(snap)
 		return snap
 	}
@@ -107,9 +136,9 @@ func (c *Cache) PollShhwitchOnce(ctx context.Context, client *http.Client, healt
 		return snap
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		snap.Error = err.Error()
+		snap.Error = auth.SanitizeError(err)
 		c.SetShhwitch(snap)
 		return snap
 	}

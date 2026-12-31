@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ericlitman/fleetinator/internal/store"
 )
 
 func TestCLIHostsValidateExportAndBackup(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	hostsPath := filepath.Join(dir, "hosts.json")
 	raw := `{
@@ -39,7 +42,7 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if err := Run(context.Background(), []string{"hosts", "validate", "--file", hostsPath}, "v-test", &stdout, &stderr); err != nil {
+	if err := Run(ctx, []string{"hosts", "validate", "--file", hostsPath}, "v-test", &stdout, &stderr); err != nil {
 		t.Fatalf("hosts validate: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "valid registry v1 with 1 hosts: linux-1") {
@@ -47,7 +50,7 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if err := Run(context.Background(), []string{"hosts", "export", "--file", hostsPath, "--format", "data-retention"}, "v-test", &stdout, &stderr); err != nil {
+	if err := Run(ctx, []string{"hosts", "export", "--file", hostsPath, "--format", "data-retention"}, "v-test", &stdout, &stderr); err != nil {
 		t.Fatalf("hosts export: %v", err)
 	}
 	if !strings.Contains(stdout.String(), `"host":"linux-1"`) {
@@ -57,10 +60,34 @@ func TestCLIHostsValidateExportAndBackup(t *testing.T) {
 	stdout.Reset()
 	dbPath := filepath.Join(dir, "fleet.db")
 	backupPath := filepath.Join(dir, "fleet.backup.db")
-	if err := Run(context.Background(), []string{"backup", "--db", dbPath, "--out", backupPath, "--verify"}, "v-test", &stdout, &stderr); err != nil {
+	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath, "--verify"}, "v-test", &stdout, &stderr); err == nil {
+		t.Fatal("expected backup to reject nonexistent source db")
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_ = st.Close()
+
+	if err := Run(ctx, []string{"backup", "--db", dbPath, "--out", backupPath, "--verify"}, "v-test", &stdout, &stderr); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "backup ok:") {
 		t.Fatalf("unexpected backup output: %q", stdout.String())
+	}
+
+	for _, cmd := range [][]string{
+		{"server", "--help"},
+		{"agent", "--help"},
+		{"status", "--help"},
+		{"backup", "--help"},
+		{"hosts", "validate", "--help"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if err := Run(ctx, cmd, "v-test", &stdout, &stderr); err != nil {
+			t.Fatalf("help %v returned error: %v", cmd, err)
+		}
 	}
 }

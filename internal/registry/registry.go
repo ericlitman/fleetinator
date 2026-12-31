@@ -8,11 +8,14 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 const SupportedVersion = 1
+
+var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 type Registry struct {
 	Version       int               `json:"version"`
@@ -105,7 +108,7 @@ func (r Registry) Validate() error {
 	seen := make(map[string]bool, len(r.Hosts))
 	for _, h := range r.Hosts {
 		name := strings.TrimSpace(h.Host)
-		if name == "" || name != h.Host || strings.ContainsAny(name, " \t\r\n/@:") {
+		if name == "" || name != h.Host || !hostNameRe.MatchString(name) {
 			return fmt.Errorf("invalid host name %q", h.Host)
 		}
 		if seen[name] {

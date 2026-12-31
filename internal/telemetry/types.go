@@ -5,6 +5,7 @@ import "time"
 type PressureLevel string
 
 const (
+	PressureUnknown  PressureLevel = "unknown"
 	PressureNormal   PressureLevel = "normal"
 	PressureElevated PressureLevel = "elevated"
 	PressureSevere   PressureLevel = "severe"

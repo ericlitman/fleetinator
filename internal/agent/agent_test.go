@@ -70,3 +70,13 @@ func TestAgentSendOnceAndTypedAPI(t *testing.T) {
 		t.Fatalf("expected 200 with token, got %d", resp.StatusCode)
 	}
 }
+
+func TestAgentRejectsCleartextRemoteTokenTransport(t *testing.T) {
+	if _, err := New(Config{
+		Host:      "linux-1",
+		ServerURL: "http://remote.example.test:8325",
+		Token:     "tok-secret",
+	}); err == nil {
+		t.Fatal("expected cleartext non-loopback http:// with token to be rejected")
+	}
+}
