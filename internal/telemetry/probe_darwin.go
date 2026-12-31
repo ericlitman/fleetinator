@@ -11,10 +11,7 @@ import (
 	"time"
 )
 
-var (
-	darwinPageSizeRe = regexp.MustCompile(`page size of (\d+) bytes`)
-	darwinCPUIdleRe  = regexp.MustCompile(`([0-9.]+)%\s+idle`)
-)
+var darwinPageSizeRe = regexp.MustCompile(`page size of (\d+) bytes`)
 
 func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 	rep.BootID = sysctlString(ctx, "kern.bootsessionuuid")
@@ -97,31 +94,9 @@ func readDarwinAvailMem(ctx context.Context) (uint64, bool) {
 func readDarwinCPUUsed(ctx context.Context) (float64, bool) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "top", "-l", "2", "-n", "0", "-s", "1").Output()
+	out, err := exec.CommandContext(cmdCtx, "iostat", "-C", "-n", "0", "-c", "2", "-w", "1").Output()
 	if err != nil {
 		return 0, false
 	}
-	var lastIdle float64
-	found := false
-	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.HasPrefix(line, "CPU usage:") {
-			continue
-		}
-		if m := darwinCPUIdleRe.FindStringSubmatch(line); len(m) == 2 {
-			if idle, err := strconv.ParseFloat(m[1], 64); err == nil {
-				lastIdle = idle
-				found = true
-			}
-		}
-	}
-	if !found {
-		return 0, false
-	}
-	used := 100.0 - lastIdle
-	if used < 0 {
-		used = 0
-	} else if used > 100 {
-		used = 100
-	}
-	return used, true
+	return parseDarwinIostatCPU(string(out))
 }
