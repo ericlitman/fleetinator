@@ -142,6 +142,29 @@ func (s *Store) ReleaseCI(ctx context.Context, r CIRunner, reason string, now ti
 	})
 }
 
+// WithdrawCI releases unlaunched offers and cancels queued requests, except those that keep selects.
+func (s *Store) WithdrawCI(ctx context.Context, keep func(CIRunner) bool, now time.Time) error {
+	rows, err := s.CIRunners(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if keep(r) {
+			continue
+		}
+		switch r.State {
+		case "pending":
+			err = s.CancelPendingReservation(ctx, r.ReservationID, now)
+		case "offered":
+			err = s.ReleaseCI(ctx, r, "scale set has no session", now)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) AckExits(ctx context.Context, setID int, before time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE ci_runners SET state=CASE state WHEN 'exited' THEN 'retired' ELSE 'done' END
 		WHERE scale_set_id=? AND state IN ('exited','exitedPendingAck') AND exited_at < ?`, setID, before.UnixNano())

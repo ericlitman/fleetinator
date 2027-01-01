@@ -13,19 +13,24 @@ func TestBudgetCapacities(t *testing.T) {
 		sets          []demand
 		slots, cursor int
 		want          []int
+		unplaceable   []int
 	}{
-		{"unknown statistics keep offers", []demand{{offered: 2, live: 1, unknown: true}}, 4, 0, []int{2}},
-		{"withdraw before reap", []demand{{offered: 1, live: 1, hint: true}}, 2, 0, []int{0}},
-		{"no slots", []demand{{}, {}}, 0, 0, []int{0, 0}},
-		{"one probe each", []demand{{}, {}}, 6, 0, []int{1, 1}},
-		{"rotate scarce slot", []demand{{offered: 1}, {}}, 1, 1, []int{0, 1}},
-		{"hint precedes probe", []demand{{}, {hint: true}}, 1, 0, []int{0, 1}},
-		{"hint keeps other probe", []demand{{hint: true}, {}}, 4, 1, []int{3, 1}},
-		{"occupied slot", []demand{{live: 1, assigned: 1}, {hint: true}}, 2, 0, []int{0, 1}},
-		{"unfilled assignments before hints", []demand{{assigned: 2}, {hint: true}}, 2, 1, []int{2, 0}},
+		{"unknown statistics keep offers", []demand{{offered: 2, live: 1, unknown: true}}, 4, 0, []int{2}, nil},
+		{"withdraw before reap", []demand{{offered: 1, live: 1, hint: true}}, 2, 0, []int{0}, nil},
+		{"no slots", []demand{{}, {}}, 0, 0, []int{0, 0}, nil},
+		{"one probe each", []demand{{}, {}}, 6, 0, []int{1, 1}, nil},
+		{"rotate scarce slot", []demand{{offered: 1}, {}}, 1, 1, []int{0, 1}, nil},
+		{"hint precedes probe", []demand{{}, {hint: true}}, 1, 0, []int{0, 1}, nil},
+		{"hint keeps other probe", []demand{{hint: true}, {}}, 4, 1, []int{3, 1}, nil},
+		{"occupied slot", []demand{{live: 1, assigned: 1}, {hint: true}}, 2, 0, []int{0, 1}, nil},
+		{"unfilled assignments before hints", []demand{{assigned: 2}, {hint: true}}, 2, 1, []int{2, 0}, nil},
+		{"unplaceable probe yields the slot", []demand{{}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}},
+		{"unplaceable hint yields the slot", []demand{{hint: true}, {}}, 1, 0, []int{0, 1}, []int{0}},
+		{"unplaceable assignment leaves the slot", []demand{{assigned: 1}, {offered: 1}}, 1, 0, []int{1, 1}, []int{0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := BudgetCapacities(tc.sets, tc.slots, tc.cursor); !slices.Equal(got, tc.want) {
+			place := func(set int) bool { return !slices.Contains(tc.unplaceable, set) }
+			if got := BudgetCapacities(tc.sets, tc.slots, tc.cursor, place); !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})

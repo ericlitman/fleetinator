@@ -59,7 +59,7 @@ func (c agentClient) call(ctx context.Context, op string, w telemetry.WorkerRepo
 	if resp.StatusCode != http.StatusOK {
 		return result, fmt.Errorf("agent %s returned %d", op, resp.StatusCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return result, fmt.Errorf("decode agent %s response: %s", op, auth.SanitizeError(err))
 	}
 	if result.WorkerIdentity != w.WorkerIdentity || (w.InvocationID != "" && w.InvocationID != result.InvocationID) {

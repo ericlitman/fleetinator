@@ -4,6 +4,11 @@ set -euo pipefail
 version=2.339.1
 digest=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 
+if [[ $(uname -m) != x86_64 ]]; then
+    echo "$0 requires an x86_64 host" >&2
+    exit 1
+fi
+
 if [[ $# -ne 2 || $EUID -ne 0 ]]; then
     echo "usage: sudo $0 <agent-user> <slots>" >&2
     exit 64

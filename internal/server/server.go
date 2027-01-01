@@ -295,6 +295,11 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RunHTTP(ctx context.Context, addr string) error {
+	if s.ci == nil {
+		if err := s.store.WithdrawCI(ctx, func(store.CIRunner) bool { return false }, s.cfg.Now()); err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()

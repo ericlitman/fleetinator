@@ -83,18 +83,23 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 	m := &Manager{config: c, github: client, db: db, fleet: fleet, agingRate: agingRate, log: log,
 		agents: make(map[string]agentClient), wake: make(chan struct{}, 1), results: make(chan pollResult, len(c.Sets))}
 	for _, h := range reg.Hosts {
-		if h.OS != "linux" || h.CISlots["ci-linux"] == 0 || h.Weight == 0 {
+		if h.OS != "linux" {
 			continue
 		}
+		slots := h.CISlots["ci-linux"]
+		if h.Weight == 0 {
+			slots = 0
+		}
 		base, err := auth.BuildAuthenticatedEndpointURL(h.AgentURL, "agent", "v1", "workers")
-		if err != nil {
-			return nil, fmt.Errorf("host %s agent URL: %s", h.Host, auth.SanitizeError(err))
+		if err == nil && (strings.Contains(base, "?") || tokens[h.Host] == "") {
+			err = errors.New("requires an authenticated agent URL and token")
 		}
-		if strings.Contains(base, "?") || tokens[h.Host] == "" {
-			return nil, fmt.Errorf("host %s requires an authenticated agent URL and token", h.Host)
+		if err == nil {
+			m.agents[h.Host] = agentClient{base: base, token: tokens[h.Host]}
+			m.slots += slots
+		} else if slots > 0 {
+			return nil, fmt.Errorf("host %s agent: %s", h.Host, auth.SanitizeError(err))
 		}
-		m.agents[h.Host] = agentClient{base: base, token: tokens[h.Host]}
-		m.slots += h.CISlots["ci-linux"]
 	}
 	for _, s := range c.Sets {
 		m.sets = append(m.sets, &scaleSet{cfg: s, hints: make(chan struct{}, 1)})

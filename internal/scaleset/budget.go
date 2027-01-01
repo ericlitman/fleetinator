@@ -40,19 +40,24 @@ func PlanReconcile(d demand) plan {
 	return p
 }
 
-func BudgetCapacities(sets []demand, slots, cursor int) []int {
+func BudgetCapacities(sets []demand, slots, cursor int, place func(set int) bool) []int {
 	target := make([]int, len(sets))
 	for i, d := range sets {
 		target[i] = max(0, d.assigned-d.live-d.exited-d.pending)
 		if d.unknown {
 			target[i] = d.offered
 		}
-		slots -= d.live + d.pending + target[i]
+		slots -= d.live + d.pending
+		for range target[i] {
+			if place(i) {
+				slots--
+			}
+		}
 	}
 	for _, hint := range []bool{true, false} {
 		for j := range sets {
 			i := (cursor + j) % len(sets)
-			if slots > 0 && !sets[i].unopened && sets[i].hint == hint && PlanReconcile(sets[i]).reap == 0 && (!sets[i].unknown || target[i] == 0) {
+			if slots > 0 && !sets[i].unopened && sets[i].hint == hint && PlanReconcile(sets[i]).reap == 0 && (!sets[i].unknown || target[i] == 0) && place(i) {
 				target[i]++
 				slots--
 			}
@@ -62,7 +67,7 @@ func BudgetCapacities(sets []demand, slots, cursor int) []int {
 		before := slots
 		for j := range sets {
 			i := (cursor + j) % len(sets)
-			if slots > 0 && sets[i].hint && !sets[i].unknown && PlanReconcile(sets[i]).reap == 0 {
+			if slots > 0 && sets[i].hint && !sets[i].unknown && PlanReconcile(sets[i]).reap == 0 && place(i) {
 				target[i]++
 				slots--
 			}

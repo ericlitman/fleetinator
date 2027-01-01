@@ -152,13 +152,19 @@ The server can run an organization's GitHub Actions jobs on Linux hosts through 
 
 A job can act as root on its host, because runner accounts belong to the `docker` group. Use a runner group that only trusted repositories can use.
 
-1. On each host, with Docker installed and no CI job running, create the slots:
+1. On each x86_64 host with Docker installed, create the slots:
 
    ```sh
    sudo ops/linux/setup.sh "$USER" 2
    ```
 
-   Runner self-update is off. GitHub stops sending jobs to a runner 30 days after a newer release, so update `version` and `digest` in `setup.sh` and run it again within that time.
+   Runner self-update is off. GitHub stops sending jobs to a runner 30 days after a newer release, so update the runner within that time:
+
+   1. Update `version` and `digest` in `setup.sh`.
+   2. Run `fleetinator drain <host>`.
+   3. Wait until no CI job runs on the host.
+   4. Run `setup.sh` again.
+   5. Run `fleetinator undrain <host>`.
 
 2. Add `--listen 127.0.0.1:8326` to the agent's command, put TLS in front of it and restart the agent:
 

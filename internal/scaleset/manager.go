@@ -12,6 +12,7 @@ import (
 	"time"
 
 	gh "github.com/actions/scaleset"
+	"github.com/ericlitman/fleetinator/internal/allocator"
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
@@ -216,6 +217,10 @@ func (m *Manager) poll(ctx context.Context, wake bool) {
 	}
 }
 
+func (s *scaleSet) owns(r store.CIRunner) bool {
+	return s.session != nil && r.ScaleSetID == s.id && strings.EqualFold(r.ScaleSetName, s.cfg.Name)
+}
+
 func (m *Manager) inventory(ctx context.Context) ([][]store.CIRunner, []demand, error) {
 	rows, err := m.db.CIRunners(ctx)
 	if err != nil {
@@ -229,7 +234,7 @@ func (m *Manager) inventory(ctx context.Context) ([][]store.CIRunner, []demand, 
 			continue
 		}
 		for _, r := range rows {
-			if r.ScaleSetID == s.id && strings.EqualFold(r.ScaleSetName, s.cfg.Name) {
+			if s.owns(r) {
 				bySet[i] = append(bySet[i], r)
 			}
 		}
@@ -250,6 +255,11 @@ func (m *Manager) reconcile(ctx context.Context) error {
 			s.hint = true
 		default:
 		}
+	}
+	if err := m.db.WithdrawCI(ctx, func(r store.CIRunner) bool {
+		return slices.ContainsFunc(m.sets, func(s *scaleSet) bool { return s.owns(r) })
+	}, time.Now()); err != nil {
+		return err
 	}
 	rows, demands, err := m.inventory(ctx)
 	if err != nil {
@@ -275,11 +285,15 @@ func (m *Manager) reconcile(ctx context.Context) error {
 			}
 		}
 	}
-	_, demands, err = m.inventory(ctx)
+	rows, demands, err = m.inventory(ctx)
 	if err != nil {
 		return err
 	}
-	target := BudgetCapacities(demands, m.slots, m.cursor)
+	hosts, err := m.db.CIFleet(ctx, m.fleet)
+	if err != nil {
+		return err
+	}
+	target := m.budget(hosts, rows, demands, m.slots)
 	var requests []store.CIRequest
 	for j := range m.sets {
 		i := (j + m.cursor) % len(m.sets)
@@ -303,19 +317,30 @@ func (m *Manager) reconcile(ctx context.Context) error {
 	if err := m.db.OfferCI(ctx, requests, time.Now(), m.fleet, m.agingRate); err != nil {
 		return err
 	}
+	before := demands
 	rows, demands, err = m.inventory(ctx)
 	if err != nil {
 		return err
+	}
+	short := false
+	for j := range m.sets {
+		i := (j + m.cursor) % len(m.sets)
+		if demands[i].offered < target[i] {
+			short = true
+		} else if short && demands[i].offered > before[i].offered {
+			m.cursor = i
+			break
+		}
 	}
 	available := 0
 	for _, d := range demands {
 		available += d.live + d.pending + d.offered
 	}
-	target = BudgetCapacities(demands, available, m.cursor)
-	hosts, err := m.db.CIFleet(ctx, m.fleet)
+	hosts, err = m.db.CIFleet(ctx, m.fleet)
 	if err != nil {
 		return err
 	}
+	target = m.budget(hosts, rows, demands, available)
 	for i, s := range m.sets {
 		d := demands[i]
 		p := PlanReconcile(d)
@@ -348,6 +373,26 @@ func (m *Manager) reconcile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, demands []demand, slots int) []int {
+	offered := make(map[string]bool)
+	for _, r := range slices.Concat(rows...) {
+		offered[r.LeaseID] = r.State == "offered"
+	}
+	hosts = slices.Clone(hosts)
+	for i, h := range hosts {
+		hosts[i].Allocations = slices.DeleteFunc(slices.Clone(h.Allocations), func(a scorer.Allocation) bool { return offered[a.LeaseID] })
+	}
+	return BudgetCapacities(demands, slots, m.cursor, func(set int) bool {
+		s := m.sets[set]
+		plan, next := allocator.Plan([]allocator.Request{{Resources: s.cfg.request(s.id).Resources}}, hosts, time.Now(), m.agingRate)
+		if plan[0].Decision.Outcome != scorer.OutcomePlaced {
+			return false
+		}
+		hosts = next
+		return true
+	})
 }
 
 func usable(hosts []scorer.Host, req scorer.ResourceVector, r store.CIRunner) bool {
@@ -457,7 +502,7 @@ func (m *Manager) recover(ctx context.Context, r store.CIRunner, reap bool) erro
 		return err
 	}
 	if r.State != "reaping" {
-		if err := m.remove(ctx, r); err != nil {
+		if err := m.remove(ctx, r); err != nil && !errors.Is(err, gh.RunnerNotFoundError) {
 			return err
 		}
 		if err := m.db.TransitionCI(ctx, r, "reaping", time.Now()); err != nil {
