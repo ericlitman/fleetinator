@@ -10,14 +10,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
+	"github.com/ericlitman/fleetinator/internal/allocator"
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
-	db *sql.DB
-	ro *sql.DB
+	db             *sql.DB
+	ro             *sql.DB
+	unfilledProbes atomic.Pointer[[]allocator.Request]
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
