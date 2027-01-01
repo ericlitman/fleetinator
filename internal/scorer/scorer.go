@@ -2,6 +2,7 @@ package scorer
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -21,6 +22,27 @@ const (
 	defaultDiskFloorGB = 40
 )
 
+type OS string
+
+func (o *OS) Set(value string) error {
+	if value == "" {
+		return errors.New("os cannot be empty")
+	}
+	if value == "any" {
+		value = ""
+	}
+	*o = OS(value)
+	return nil
+}
+
+func (o *OS) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	return o.Set(value)
+}
+
 type ResourceVector struct {
 	WorkloadKind         string   `json:"workloadKind"`
 	CPUCores             float64  `json:"cpuCores"`
@@ -30,8 +52,7 @@ type ResourceVector struct {
 	NeedsSimulator       bool     `json:"needsSimulator,omitempty"`
 	RequiredCapabilities []string `json:"requiredCapabilities,omitempty"`
 	RequiredVolume       string   `json:"requiredVolume,omitempty"`
-	PreferLinux          bool     `json:"preferLinux,omitempty"`
-	AllowMacSpill        bool     `json:"allowMacSpill,omitempty"`
+	OS                   OS       `json:"os,omitempty"`
 	AllowLaptop          bool     `json:"allowLaptop,omitempty"`
 	Overflow             string   `json:"overflow,omitempty"`
 	RetainedHost         string   `json:"retainedHost,omitempty"`
@@ -49,7 +70,12 @@ func (r ResourceVector) Validate() error {
 	if r.Overflow != "" && r.Overflow != OverflowCloud {
 		return fmt.Errorf("overflow must be empty or %q", OverflowCloud)
 	}
-	return nil
+	switch r.OS {
+	case "", "any", "linux", "darwin":
+		return nil
+	default:
+		return errors.New("os must be any, linux or darwin")
+	}
 }
 
 type Allocation struct {
@@ -133,11 +159,6 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 		hosts = hosts[i : i+1]
 	}
 
-	var maxSingle, maxMulti int
-	for _, h := range hosts {
-		maxSingle = max(maxSingle, h.Config.SingleCore)
-		maxMulti = max(maxMulti, h.Config.MultiCore)
-	}
 	d := Decision{Candidates: make([]Candidate, 0, len(hosts))}
 	impossible, awaitingFirstReport := 0, false
 	for _, h := range hosts {
@@ -145,7 +166,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 		switch c.Status {
 		case StatusEligible:
 			c.Headroom = headroom(h)
-			c.Score = float64(h.Config.Weight) * benchmark(h.Config, maxSingle, maxMulti) * c.Headroom
+			c.Score = float64(h.Config.Weight) * benchmark(h.Config, req.OS) * c.Headroom
 		case StatusImpossible:
 			impossible++
 		case StatusUnavailable:
@@ -228,15 +249,15 @@ func evaluate(req ResourceVector, h Host) Candidate {
 }
 
 func tier(req ResourceVector, cfg registry.HostConfig) (int, bool) {
+	macFallback := cfg.OS == "darwin" && req.OS != "darwin"
 	switch {
 	case req.RetainedHost != "":
 		return 1, true
-	case !cfg.AlwaysOn && !req.AllowLaptop,
-		req.PreferLinux && cfg.OS != "linux" && !req.AllowMacSpill:
+	case !cfg.AlwaysOn && !req.AllowLaptop, macFallback && req.Overflow == OverflowCloud:
 		return 0, false
 	case !cfg.AlwaysOn:
 		return 3, true
-	case req.PreferLinux && cfg.OS != "linux":
+	case macFallback:
 		return 2, true
 	default:
 		return 1, true
@@ -254,6 +275,8 @@ func impossibleReason(req ResourceVector, h Host) string {
 		}
 	}
 	switch {
+	case req.OS != "" && req.OS != "any" && req.OS != OS(cfg.OS):
+		return fmt.Sprintf("os is %q, request requires %q", cfg.OS, req.OS)
 	case req.SimUser != "" && (cfg.OS != "darwin" || cfg.SimUser != req.SimUser):
 		return fmt.Sprintf("simUser is %q, request requires %q", cfg.SimUser, req.SimUser)
 	case req.NeedsSimulator && cfg.OS != "darwin":
@@ -454,11 +477,10 @@ func headroom(h Host) float64 {
 	))
 }
 
-func benchmark(cfg registry.HostConfig, maxSingle, maxMulti int) float64 {
-	single := float64(cfg.SingleCore) / float64(maxSingle)
-	multi := float64(cfg.MultiCore) / float64(maxMulti)
-	if cfg.OS == "darwin" {
-		return 0.65*single + 0.35*multi
+func benchmark(cfg registry.HostConfig, os OS) float64 {
+	single, multi := float64(cfg.SingleCore), float64(cfg.MultiCore)
+	if os == "darwin" {
+		return math.Pow(single, 0.65) * math.Pow(multi, 0.35)
 	}
-	return 0.50*single + 0.50*multi
+	return math.Sqrt(single * multi)
 }

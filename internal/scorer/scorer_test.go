@@ -70,23 +70,21 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 }
 
 func TestBenchmarkWeightingGolden(t *testing.T) {
-	d := Pick(ResourceVector{WorkloadKind: "delegate"}, []Host{
+	hosts := []Host{
 		idleHost("mini", "darwin", 4259, 29185),
 		idleHost("studio", "darwin", 2720, 21800),
 		idleHost("bee", "linux", 2652, 15182),
-	})
-	want := map[string]float64{
-		"mini":   100,
-		"studio": 100 * (0.65*2720/4259 + 0.35*21800/29185),
-		"bee":    100 * (0.50*2652/4259 + 0.50*15182/29185),
 	}
-	for _, c := range d.Candidates {
-		if !near(c.Score, want[c.Host]) {
-			t.Errorf("%s score = %v, want %v", c.Host, c.Score, want[c.Host])
+	for os, want := range map[OS]map[string]float64{
+		"any":    {"mini": 1114894.2326516898, "studio": 770038.9600533209, "bee": 634528.6754749544},
+		"darwin": {"mini": 835325.7325374311, "studio": 563546.245038514, "bee": 0},
+	} {
+		d := Pick(ResourceVector{WorkloadKind: "delegate", OS: os}, hosts)
+		for _, c := range d.Candidates {
+			if !near(c.Score, want[c.Host]) {
+				t.Errorf("%s on %s score = %v, want %v", os, c.Host, c.Score, want[c.Host])
+			}
 		}
-	}
-	if d.Host != "mini" {
-		t.Errorf("picked %q, want mini", d.Host)
 	}
 }
 
@@ -117,15 +115,19 @@ func TestTierOrdering(t *testing.T) {
 		host    string
 		outcome Outcome
 	}{
-		"linux first despite a lower score": {ResourceVector{PreferLinux: true, AllowMacSpill: true}, []Host{mac, linux}, "bee", OutcomePlaced},
-		"spill to an always-on mac at once": {ResourceVector{PreferLinux: true, AllowMacSpill: true}, []Host{mac, busyLinux}, "mini", OutcomePlaced},
-		"no spill unless allowed":           {ResourceVector{PreferLinux: true}, []Host{mac, busyLinux}, "", OutcomeQueued},
+		"linux first despite a lower score": {ResourceVector{}, []Host{mac, linux}, "bee", OutcomePlaced},
+		"any prefers linux":                 {ResourceVector{OS: "any"}, []Host{mac, linux}, "bee", OutcomePlaced},
+		"spill to an always-on mac at once": {ResourceVector{}, []Host{mac, busyLinux}, "mini", OutcomePlaced},
+		"linux only":                        {ResourceVector{OS: "linux"}, []Host{mac, busyLinux}, "", OutcomeQueued},
+		"darwin only":                       {ResourceVector{OS: "darwin"}, []Host{drainedMac, linux}, "", OutcomeQueued},
+		"mac-only slot":                     {ResourceVector{SlotKind: "ci-darwin"}, []Host{mac, linux}, "mini", OutcomePlaced},
 		"laptop excluded":                   {ResourceVector{}, []Host{laptop, drainedMac}, "", OutcomeQueued},
 		"laptop only after always-on":       {ResourceVector{AllowLaptop: true}, []Host{laptop, mac}, "mini", OutcomePlaced},
 		"laptop when allowed":               {ResourceVector{AllowLaptop: true}, []Host{laptop, drainedMac}, "laptop", OutcomePlaced},
 		"retained laptop":                   {ResourceVector{RetainedHost: "laptop"}, []Host{laptop, mac}, "laptop", OutcomePlaced},
-		"cloud overflow":                    {ResourceVector{PreferLinux: true, Overflow: OverflowCloud}, []Host{busyLinux, mac}, "", OutcomeOverflowCloud},
-		"cloud overflow prefers local":      {ResourceVector{PreferLinux: true, Overflow: OverflowCloud}, []Host{linux}, "bee", OutcomePlaced},
+		"cloud overflow":                    {ResourceVector{Overflow: OverflowCloud}, []Host{busyLinux, mac}, "", OutcomeOverflowCloud},
+		"cloud overflow prefers local":      {ResourceVector{OS: "any", Overflow: OverflowCloud}, []Host{linux, mac}, "bee", OutcomePlaced},
+		"darwin before cloud":               {ResourceVector{OS: "darwin", Overflow: OverflowCloud}, []Host{linux, mac}, "mini", OutcomePlaced},
 		"impossible everywhere":             {ResourceVector{CPUCores: 25}, []Host{linux, mac}, "", OutcomeRejected},
 		"unmounted volume everywhere":       {ResourceVector{RequiredVolume: "/nope"}, []Host{linux, mac}, "", OutcomeQueued},
 		"memory above the reported total":   {ResourceVector{MemGB: 64}, []Host{smallMem}, "", OutcomeQueued},
@@ -137,7 +139,7 @@ func TestTierOrdering(t *testing.T) {
 		"overflow missing in grace":         {ResourceVector{Overflow: OverflowCloud}, []Host{drainedMac, missing(true)}, "", OutcomeQueued},
 		"overflow missing after grace":      {ResourceVector{Overflow: OverflowCloud}, []Host{drainedMac, missing(false)}, "", OutcomeOverflowCloud},
 		"overflow impossible in grace":      {ResourceVector{Overflow: OverflowCloud, CPUCores: 25}, []Host{missing(true)}, "", OutcomeOverflowCloud},
-		"reported host placed in grace":     {ResourceVector{Overflow: OverflowCloud}, []Host{mac, missing(true)}, "mini", OutcomePlaced},
+		"reported host placed in grace":     {ResourceVector{}, []Host{mac, missing(true)}, "mini", OutcomePlaced},
 		"retained host held":                {ResourceVector{RetainedHost: "bee", Overflow: OverflowCloud}, []Host{heldLinux}, "", OutcomeQueued},
 	} {
 		if d := Pick(tc.req, tc.hosts); d.Host != tc.host || d.Outcome != tc.outcome {

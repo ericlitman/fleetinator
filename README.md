@@ -15,7 +15,7 @@ CGO_ENABLED=0 go build .
 - `fleetinator server --hosts <hosts.json> --tokens <tokens.json> [--aging-rate <levels per second>]`
 - `fleetinator agent --host <name> --server <url> --token-file <host.token> [--simlock <path>]`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
-- `fleetinator pick --workload <kind> [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--prefer-linux] [--allow-mac-spill] [--json]`
+- `fleetinator pick --workload <kind> [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--os any|linux|darwin] [--json]`
 - `fleetinator decisions [--host <host>] [--limit <n>] [--json]`
 - `fleetinator drain <host> [--reason <text>]`
 - `fleetinator undrain <host>`
@@ -47,9 +47,11 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 A reservation request looks like this:
 
 ```json
-{"idempotencyKey": "run-42", "workloadKind": "run-these", "basePriority": 4, "cpuCores": 4, "memGb": 8, "worktreePath": "/home/me/worktrees/run-42", "preferLinux": true, "allowMacSpill": true}
+{"idempotencyKey": "run-42", "workloadKind": "run-these", "basePriority": 4, "cpuCores": 4, "memGb": 8, "worktreePath": "/home/me/worktrees/run-42", "os": "any"}
 ```
 
+- `os` defaults to `any`. The scheduler tries always-on Linux hosts first, then always-on Macs. With `overflow: "cloud"`, it overflows instead of using a Mac. Set `os` to `linux` or `darwin` to require that OS.
+- Laptops come last and require `allowLaptop: true`. A `retainedHost` pins the request to that host regardless of tier.
 - `basePriority` is `1` (highest) to `5`. A queued request gains `--aging-rate` levels per second, one level per minute by default.
 - `idempotencyKey` returns the stored reservation on every replay, including `failed` and `overflowed` ones. Reusing a key with a different request returns HTTP `409`. Use a new key to try a failed request again.
 - `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. Until then, `release` returns HTTP `409`. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
