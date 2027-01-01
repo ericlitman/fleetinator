@@ -280,7 +280,7 @@ func (s *slot) prepare() error {
 }
 
 func (s *slot) stage(jit string) error {
-	env := fmt.Sprintf("CI_SLOT_NAME=%s-slot-%d\nCI_WORKER_ID=%s\n", s.Host, s.SlotIndex, s.WorkerID)
+	env := fmt.Sprintf("CI_SLOT_NAME=%s-slot-%d\n", s.Host, s.SlotIndex)
 	if err := os.WriteFile(s.path("env"), []byte(env), 0600); err != nil {
 		return err
 	}
@@ -318,10 +318,9 @@ func (s *slot) empty() bool {
 	return errors.Is(err, os.ErrNotExist) || err == nil && strings.Contains("\n"+string(data), "\npopulated 0\n")
 }
 
-func (s *slot) busy() (bool, error) {
+func (s *slot) processes() (listener, worker bool, err error) {
 	root := "/sys/fs/cgroup" + s.group()
-	var listener, worker bool
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.IsDir() {
 			return err
 		}
@@ -331,6 +330,9 @@ func (s *slot) busy() (bool, error) {
 		}
 		for _, pid := range strings.Fields(string(data)) {
 			comm, err := os.ReadFile("/proc/" + pid + "/comm")
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -343,10 +345,7 @@ func (s *slot) busy() (bool, error) {
 		}
 		return nil
 	})
-	if err == nil && !listener && !worker {
-		err = errConflict
-	}
-	return worker, err
+	return listener, worker, err
 }
 
 func removeStage(path string) error {
@@ -367,37 +366,26 @@ func (s *slot) inspect() (telemetry.WorkerReport, error) {
 	if inv != "" && r.InvocationID != "" && inv != r.InvocationID {
 		return r, errConflict
 	}
-	dir := fmt.Sprintf("%s/%d/runner/", telemetry.CISlotsDir, s.SlotIndex)
 	switch {
 	case u.stopped() && s.empty():
-		data, err := os.ReadFile(dir + ".fleetinator-clean")
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return r, err
-		}
-		id, cleaned, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
-		if id == r.WorkerID && cleaned != "" {
-			if (r.InvocationID != "" && r.InvocationID != cleaned) || (inv != "" && inv != cleaned) {
-				return r, errConflict
-			}
-			r.InvocationID = cleaned
-		} else if r.InvocationID != "" || inv != "" || u["ActiveState"] == "failed" {
-			return r, errConflict
-		}
 		r.State = "exited"
 	case u["ActiveState"] == "active" && u["SubState"] == "running" && inv != "" && u["Job"] == "" && u["ControlGroup"] == s.group():
 		r.InvocationID = inv
-		busy, err := s.busy()
+		listener, worker, err := s.processes()
 		if err != nil {
 			return r, err
 		}
-		_, markerErr := os.Stat(dir + ".fleetinator-pickup")
+		_, markerErr := os.Stat(fmt.Sprintf("%s/%d/runner/.fleetinator-pickup", telemetry.CISlotsDir, s.SlotIndex))
 		if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
 			return r, markerErr
 		}
-		if busy || markerErr == nil || r.State == "running" {
+		switch {
+		case worker || markerErr == nil || r.State == "running":
 			r.State = "running"
-		} else {
+		case listener:
 			r.State = "idle"
+		default:
+			r.State = "transition"
 		}
 	default:
 		r.State = "transition"
