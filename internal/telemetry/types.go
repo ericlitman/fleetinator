@@ -9,22 +9,66 @@ type DiskVolume struct {
 }
 
 type HostReport struct {
-	Host           string       `json:"host"`
-	OS             string       `json:"os"`
-	Arch           string       `json:"arch"`
-	BootID         string       `json:"bootId"`
-	SampledAt      time.Time    `json:"sampledAt"`
-	CPUCores       int          `json:"cpuCores"`
-	CPUUsedPercent *float64     `json:"cpuUsedPercent,omitempty"`
-	Load1          float64      `json:"load1"`
-	Load5          float64      `json:"load5"`
-	Load15         float64      `json:"load15"`
-	MemTotalGB     *float64     `json:"memTotalGb,omitempty"`
-	MemAvailGB     *float64     `json:"memAvailGb,omitempty"`
-	MemAvailRatio  *float64     `json:"memAvailRatio,omitempty"`
-	Disks          []DiskVolume `json:"disks"`
-	HeavySlots     []int        `json:"heavySlots,omitempty"`
-	HeavySlotError string       `json:"heavySlotError,omitempty"`
+	Host             string            `json:"host"`
+	OS               string            `json:"os"`
+	Arch             string            `json:"arch"`
+	BootID           string            `json:"bootId"`
+	SampledAt        time.Time         `json:"sampledAt"`
+	CPUCores         int               `json:"cpuCores"`
+	CPUUsedPercent   *float64          `json:"cpuUsedPercent,omitempty"`
+	Load1            float64           `json:"load1"`
+	Load5            float64           `json:"load5"`
+	Load15           float64           `json:"load15"`
+	MemTotalGB       *float64          `json:"memTotalGb,omitempty"`
+	MemAvailGB       *float64          `json:"memAvailGb,omitempty"`
+	MemAvailRatio    *float64          `json:"memAvailRatio,omitempty"`
+	Disks            []DiskVolume      `json:"disks"`
+	HeavySlots       []int             `json:"heavySlots,omitempty"`
+	HeavySlotHolders []SlotHolder      `json:"heavySlotHolders,omitempty"`
+	HeavySlotError   string            `json:"heavySlotError,omitempty"`
+	Pressure         *PressureSnapshot `json:"pressure,omitempty"`
+	Simlock          *SimlockStatus    `json:"simlock,omitempty"`
+	SimlockError     string            `json:"simlockError,omitempty"`
+	ProbeErrors      map[string]string `json:"probeErrors,omitempty"`
+}
+
+type SlotHolder struct {
+	Slot      int    `json:"slot"`
+	PID       int    `json:"pid,omitempty"`
+	Label     string `json:"label,omitempty"`
+	LeaseID   string `json:"leaseId,omitempty"`
+	CWD       string `json:"cwd,omitempty"`
+	Legacy    bool   `json:"legacy,omitempty"`
+	Malformed bool   `json:"malformed,omitempty"`
+}
+
+type PressureLevel string
+
+const (
+	PressureNormal   PressureLevel = "normal"
+	PressureElevated PressureLevel = "elevated"
+	PressureSevere   PressureLevel = "severe"
+)
+
+type PressureReading struct {
+	SomeAvg10 float64 `json:"someAvg10"`
+	FullAvg10 float64 `json:"fullAvg10"`
+}
+
+type PressureSnapshot struct {
+	Level         PressureLevel    `json:"level,omitempty"`
+	CPU           *PressureReading `json:"cpu,omitempty"`
+	Memory        *PressureReading `json:"memory,omitempty"`
+	IO            *PressureReading `json:"io,omitempty"`
+	DarwinVMLevel int              `json:"darwinVmLevel,omitempty"`
+	Error         string           `json:"error,omitempty"`
+}
+
+type SimlockStatus struct {
+	Running    int `json:"running"`
+	Reserved   int `json:"reserved"`
+	MaxRunning int `json:"maxRunning"`
+	MaxDevices int `json:"maxDevices"`
 }
 
 type Freshness string

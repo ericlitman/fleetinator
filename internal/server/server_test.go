@@ -58,6 +58,7 @@ func TestTelemetryAuthAndStatus(t *testing.T) {
 	srv, err := New(Config{
 		HostsPath:  hostsPath,
 		TokensPath: tokensPath,
+		AgingRate:  1,
 		Now:        func() time.Time { return now },
 	}, st, telemetry.NewCache(func() time.Time { return now }))
 	if err != nil {
@@ -99,7 +100,7 @@ func TestTelemetryAuthAndStatus(t *testing.T) {
 		}
 	}
 
-	oversized := `{"host":"linux-1","bootId":"` + strings.Repeat("a", MaxTelemetryBodyBytes) + `"}`
+	oversized := `{"host":"linux-1","bootId":"` + strings.Repeat("a", MaxBodyBytes) + `"}`
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/telemetry/linux-1", bytes.NewBufferString(oversized))
 	req.Header.Set("Authorization", "Bearer secret-tok-1")
 	resp, err := ts.Client().Do(req)

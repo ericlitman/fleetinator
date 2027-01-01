@@ -22,11 +22,13 @@ import (
 const ReportInterval = 5 * time.Second
 
 type Config struct {
-	Host       string
-	ServerURL  string
-	Token      string
-	HTTPClient *http.Client
-	Logger     *slog.Logger
+	Host      string
+	ServerURL string
+	Token     string
+	// SimlockPath overrides the search for the macOS simlock binary.
+	SimlockPath string
+	HTTPClient  *http.Client
+	Logger      *slog.Logger
 }
 
 type Agent struct {
@@ -68,7 +70,7 @@ func New(cfg Config) (*Agent, error) {
 	return &Agent{
 		cfg:       cfg,
 		endpoint:  endpoint,
-		collector: &telemetry.Collector{Host: cfg.Host},
+		collector: &telemetry.Collector{Host: cfg.Host, SimlockPath: cfg.SimlockPath},
 		client:    client,
 		log:       cfg.Logger,
 	}, nil
@@ -98,7 +100,9 @@ func (a *Agent) postReport(ctx context.Context, rep telemetry.HostReport) error 
 }
 
 func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
-	rep := a.collector.Collect(ctx)
+	collectCtx, cancel := context.WithTimeout(ctx, ReportInterval)
+	defer cancel()
+	rep := a.collector.Collect(collectCtx)
 	return rep, a.postReport(ctx, rep)
 }
 

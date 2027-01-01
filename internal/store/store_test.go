@@ -4,11 +4,15 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"syscall"
 	"testing"
+
+	"github.com/ericlitman/fleetinator/internal/scorer"
 )
 
 func privateTempDir(t *testing.T) string {
@@ -51,6 +55,35 @@ func readNotes(t *testing.T, st *Store) []string {
 	return got
 }
 
+func dumpTable(t *testing.T, st *Store, table string) []string {
+	t.Helper()
+	rows, err := st.db.Query(`SELECT * FROM ` + table + ` ORDER BY 1`)
+	if err != nil {
+		t.Fatalf("query %s: %v", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns of %s: %v", table, err)
+	}
+	var out []string
+	for rows.Next() {
+		values := make([]any, len(columns))
+		targets := make([]any, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			t.Fatalf("scan %s: %v", table, err)
+		}
+		out = append(out, fmt.Sprintf("%v", values))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	return out
+}
+
 func requireMode(t *testing.T, path string, want os.FileMode) os.FileInfo {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -78,6 +111,15 @@ func TestBackupRestoresExactRows(t *testing.T) {
 		t.Fatalf("expected synchronous=FULL (2), got %d err=%v", syncMode, err)
 	}
 
+	placed := []Reservation{
+		reserve(t, st, ciRequest("worker")),
+		reserve(t, st, ReservationRequest{IdempotencyKey: "heartbeat", WorktreePath: "/w/tree"}),
+		reserve(t, st, ReservationRequest{IdempotencyKey: "cloud", ResourceVector: scorer.ResourceVector{CPUCores: 99, Overflow: "cloud"}}),
+	}
+	if err := st.Drain(ctx, "linux-2", "maintenance", testNow); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
 	want := []string{"checkpointed", "wal only"}
 	for _, stmt := range []string{
 		`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
@@ -94,7 +136,7 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	}
 	requireMode(t, dbPath+"-shm", 0600)
 
-	backupDir := filepath.Join(dir, "backups")
+	backupDir := filepath.Join(dir, "backups?a#b%41")
 	if err := os.Mkdir(backupDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -128,6 +170,21 @@ func TestBackupRestoresExactRows(t *testing.T) {
 		t.Fatalf("expected restored rows %q, got %q", want, got)
 	}
 
+	for _, res := range placed {
+		if got, err := restored.Reservation(ctx, res.ID); err != nil || !reflect.DeepEqual(got, res) {
+			t.Fatalf("expected restored reservation %+v, got %+v err=%v", res, got, err)
+		}
+	}
+	for _, table := range []string{"reservations", "workers", "assignments", "host_drains", "placement_decisions"} {
+		before, after := dumpTable(t, st, table), dumpTable(t, restored, table)
+		if len(before) == 0 || !slices.Equal(before, after) {
+			t.Fatalf("%s: expected restored rows %q, got %q", table, before, after)
+		}
+	}
+	if _, err := restored.db.Exec(`DELETE FROM reservations`); err == nil {
+		t.Fatal("expected foreign keys to be enforced on the restored database")
+	}
+
 	violatingPath := filepath.Join(dir, "violating.db")
 	for _, stmt := range []string{
 		`PRAGMA foreign_keys=OFF`,
@@ -145,7 +202,8 @@ func TestBackupRestoresExactRows(t *testing.T) {
 	}
 	corrupted := slices.Clone(raw)
 	corrupted[len(raw)/2] = 0xff
-	for name, tc := range map[string]struct {
+	verifyDir := t.TempDir()
+	cases := map[string]struct {
 		raw []byte
 		ok  bool
 	}{
@@ -154,11 +212,18 @@ func TestBackupRestoresExactRows(t *testing.T) {
 		"truncated":             {raw[:len(raw)/2], false},
 		"corrupted":             {corrupted, false},
 		"foreign key violation": {violating, false},
-	} {
-		err := verifyBackupBytes(ctx, tc.raw)
-		if (err == nil) != tc.ok {
-			t.Errorf("verifyBackupBytes %s: expected ok=%v, got %v", name, tc.ok, err)
+	}
+	for name, tc := range cases {
+		path := filepath.Join(verifyDir, name)
+		if err := os.WriteFile(path, tc.raw, 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
 		}
+		if err := verifyBackup(ctx, path); (err == nil) != tc.ok {
+			t.Errorf("verifyBackup %s: expected ok=%v, got %v", name, tc.ok, err)
+		}
+	}
+	if entries, err := os.ReadDir(verifyDir); err != nil || len(entries) != len(cases) {
+		t.Errorf("expected verification to create no sidecars, got %v err=%v", entries, err)
 	}
 }
 

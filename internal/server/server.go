@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
+	"log/slog"
+	"math"
 	"net/http"
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/registry"
+	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
@@ -19,21 +20,29 @@ const (
 	// OperatorTokenKey is the entry in tokens.json authorized to read fleet-wide status.
 	OperatorTokenKey = "operator"
 
-	// MaxTelemetryBodyBytes is the maximum accepted HTTP body size for POST /v1/telemetry/{host}.
-	MaxTelemetryBodyBytes = 4 << 20
+	// MaxBodyBytes is the maximum accepted HTTP request body size.
+	MaxBodyBytes = 4 << 20
+
+	// StartupGraceWindow is how long after a start the server waits for agents and callers before it treats them as silent.
+	StartupGraceWindow = 15 * time.Second
+
+	reconcileInterval = 5 * time.Second
 )
 
 type Config struct {
 	HostsPath  string
 	TokensPath string
-	Now        func() time.Time
+	// AgingRate is how many priority levels a queued request gains per second of waiting.
+	AgingRate float64
+	Now       func() time.Time
+	Logger    *slog.Logger
 }
 
 type Server struct {
+	cfg       Config
 	store     *store.Store
 	cache     *telemetry.Cache
 	startedAt time.Time
-	now       func() time.Time
 	reg       registry.Registry
 	tokens    map[string]string
 }
@@ -42,8 +51,17 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 	if cfg.TokensPath == "" {
 		return nil, errors.New("server requires a tokens file")
 	}
+	if math.IsNaN(cfg.AgingRate) || math.IsInf(cfg.AgingRate, 0) || cfg.AgingRate <= 0 {
+		return nil, errors.New("server requires a positive aging rate")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cache == nil {
+		cache = telemetry.NewCache(cfg.Now)
 	}
 	reg, err := registry.Load(cfg.HostsPath)
 	if err != nil {
@@ -53,24 +71,24 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cache == nil {
-		cache = telemetry.NewCache(cfg.Now)
-	}
-	return &Server{
-		store:     st,
-		cache:     cache,
-		startedAt: cfg.Now(),
-		now:       cfg.Now,
-		reg:       reg,
-		tokens:    tokens,
-	}, nil
+	return &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now(), reg: reg, tokens: tokens}, nil
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
-	mux.HandleFunc("GET /v1/status", s.handleStatus)
+	mux.HandleFunc("GET /v1/status", s.operator(s.handleStatus))
 	mux.HandleFunc("POST /v1/telemetry/{host}", s.handleTelemetry)
+	mux.HandleFunc("POST /v1/reservations", s.operator(s.handleReserve))
+	mux.HandleFunc("GET /v1/reservations/{id}", s.operator(s.handleReservation))
+	mux.HandleFunc("POST /v1/assignments/{id}/heartbeat", s.operator(s.handleHeartbeat))
+	mux.HandleFunc("POST /v1/assignments/{id}/release", s.operator(s.handleRelease))
+	mux.HandleFunc("POST /v1/pick", s.operator(s.handlePick))
+	mux.HandleFunc("POST /v1/hosts/{host}/drain", s.operator(s.handleDrain))
+	mux.HandleFunc("POST /v1/hosts/{host}/undrain", s.operator(s.handleUndrain))
+	mux.HandleFunc("GET /v1/decisions", s.operator(s.handleDecisions))
+	mux.HandleFunc("POST /v1/workers/{id}/force-release", s.operator(s.handleForceRelease))
+	mux.HandleFunc("POST /v1/workers/{id}/confirm-exit", s.handleConfirmExit)
 	return mux
 }
 
@@ -91,6 +109,14 @@ type HostStatus struct {
 	ReceivedAt *time.Time                    `json:"receivedAt,omitempty"`
 	Telemetry  *telemetry.HostReport         `json:"telemetry,omitempty"`
 	Shhwitch   *telemetry.ShhwitchHostHealth `json:"shhwitch,omitempty"`
+
+	Drained            bool                        `json:"drained"`
+	UnknownCount       int                         `json:"unknownCount"`
+	ActiveReservations int                         `json:"activeReservations"`
+	LeasedHeavySlots   int                         `json:"leasedHeavySlots"`
+	UnleasedHeavySlots int                         `json:"unleasedHeavySlots"`
+	Pressure           *telemetry.PressureSnapshot `json:"pressure,omitempty"`
+	Simlock            *telemetry.SimlockStatus    `json:"simlock,omitempty"`
 }
 
 type StatusResponse struct {
@@ -102,6 +128,16 @@ type StatusResponse struct {
 func (s *Server) authorized(r *http.Request, tokenKey string) bool {
 	presented, ok := auth.BearerToken(r)
 	return ok && auth.ConstantTimeEqual(presented, s.tokens[tokenKey])
+}
+
+func (s *Server) operator(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r, OperatorTokenKey) {
+			writeUnauthorized(w)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -132,16 +168,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r, OperatorTokenKey) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	occupancy, err := s.store.Occupancy(r.Context())
+	if err != nil {
+		s.writeStoreError(w, err)
 		return
 	}
 	shh := s.cache.Shhwitch()
 	hosts := make([]HostStatus, 0, len(s.reg.Hosts))
 	for _, cfg := range s.reg.Hosts {
+		occupied := occupancy[cfg.Host]
 		hs := HostStatus{
-			Config:    cfg,
-			Freshness: telemetry.FreshnessMissing,
+			Config:             cfg,
+			Freshness:          telemetry.FreshnessMissing,
+			Drained:            occupied.Drained,
+			ActiveReservations: len(occupied.Allocations),
+		}
+		for _, a := range occupied.Allocations {
+			if a.Unknown {
+				hs.UnknownCount++
+			}
 		}
 		if rec, fresh := s.cache.Get(cfg.Host); fresh != telemetry.FreshnessMissing {
 			rep := rec.Report
@@ -149,6 +194,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			hs.Freshness = fresh
 			hs.ReceivedAt = &ts
 			hs.Telemetry = &rep
+			hs.LeasedHeavySlots, hs.UnleasedHeavySlots = scorer.HeavyHolders(&rep, occupied.Allocations)
+			hs.Pressure, hs.Simlock = rep.Pressure, rep.Simlock
 		}
 		if shhHost, ok := shh.Hosts[cfg.Host]; ok {
 			copyHost := shhHost
@@ -157,7 +204,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		hosts = append(hosts, hs)
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		GeneratedAt: s.now().UTC(),
+		GeneratedAt: s.cfg.Now().UTC(),
 		Shhwitch:    shh,
 		Hosts:       hosts,
 	})
@@ -166,34 +213,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	host := r.PathValue("host")
 	if _, known := s.reg.Host(host); !known || !s.authorized(r, host) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		writeUnauthorized(w)
 		return
 	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, MaxTelemetryBodyBytes)
 	var report *telemetry.HostReport
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&report); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "telemetry payload exceeds maximum size"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid telemetry JSON: %v", err)})
+	if !decodeBody(w, r, &report) {
 		return
 	}
 	if report == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid telemetry JSON: null payload"})
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "telemetry payload exceeds maximum size"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid telemetry JSON: trailing data"})
 		return
 	}
 	if report.Host != host {
@@ -205,7 +233,23 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cache.Put(*report)
+	if !s.cache.Put(*report) {
+		s.cfg.Logger.Warn("ignored telemetry sampled before the cached report", "host", host, "sampledAt", report.SampledAt)
+		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "host": host, "stale": true})
+		return
+	}
+	currentBootID := func() string {
+		rec, _ := s.cache.Get(host)
+		return rec.Report.BootID
+	}
+	released, err := s.store.ReleasePreBoot(r.Context(), host, currentBootID, s.cfg.Now())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if released > 0 {
+		s.cfg.Logger.Warn("released workers from before a host reboot", "host", host, "count", released)
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "host": host})
 }
 
@@ -218,6 +262,7 @@ func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	go s.reconcileLoop(ctx)
 	errCh := make(chan error, 1)
 	go func() {
 		err := httpSrv.ListenAndServe()
@@ -235,6 +280,10 @@ func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

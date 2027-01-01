@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 type Store struct {
 	db *sql.DB
+	ro *sql.DB
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -165,9 +165,12 @@ func checkExistingAt(dirFD int, base string, makePrivate bool) error {
 	return nil
 }
 
-func sqliteURI(absPath, mode string) string {
+const connectionParams = "&_txlock=immediate&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
+const readOnlyParams = "&_pragma=query_only(ON)"
+
+func sqliteURI(absPath, mode, params string) string {
 	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(absPath)
-	return "file:" + escaped + "?mode=" + mode
+	return "file:" + escaped + "?mode=" + mode + params
 }
 
 func openDB(ctx context.Context, path string, create bool) (*Store, error) {
@@ -178,10 +181,8 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	defer func() { _ = unix.Close(dirFD) }()
 
 	mode := "rw"
-	pragmas := []string{"PRAGMA foreign_keys=ON;", "PRAGMA synchronous=FULL;"}
 	if create {
 		mode = "rwc"
-		pragmas = []string{"PRAGMA journal_mode=WAL;", "PRAGMA foreign_keys=ON;", "PRAGMA synchronous=FULL;"}
 		err = createPrivateAt(dirFD, base)
 	}
 	if !create || errors.Is(err, unix.EEXIST) {
@@ -191,22 +192,54 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 		return nil, fmt.Errorf("prepare db files: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", sqliteURI(resolved, mode))
+	db, err := sql.Open("sqlite", sqliteURI(resolved, mode, connectionParams))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
-		}
+	st := &Store{db: db}
+	if create {
+		err = st.initialize(ctx)
+	} else {
+		err = st.Ping(ctx)
 	}
-	return &Store{db: db}, nil
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if create {
+		ro, err := sql.Open("sqlite", sqliteURI(resolved, "ro", readOnlyParams))
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		ro.SetMaxIdleConns(1)
+		if err := ro.PingContext(ctx); err != nil {
+			_ = errors.Join(ro.Close(), db.Close())
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		st.ro = ro
+	}
+	return st, nil
+}
+
+func (s *Store) initialize(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA journal_mode=WAL;"); err != nil {
+		return fmt.Errorf("enable WAL: %w", err)
+	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			return fmt.Errorf("create schema: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) Close() error {
+	if s.ro != nil {
+		return errors.Join(s.ro.Close(), s.db.Close())
+	}
 	return s.db.Close()
 }
 
@@ -266,46 +299,38 @@ func (s *Store) stageBackup(ctx context.Context, tmpDirFD int, path string) erro
 	if err != nil {
 		return fmt.Errorf("open staged backup: %w", err)
 	}
-	syncErr := errors.Join(f.Chmod(0600), f.Sync())
-	raw, readErr := io.ReadAll(f)
-	if err := errors.Join(syncErr, readErr, f.Close()); err != nil {
-		return fmt.Errorf("sync and read staged backup: %w", err)
+	if err := errors.Join(f.Chmod(0600), f.Sync(), f.Close()); err != nil {
+		return fmt.Errorf("sync staged backup: %w", err)
 	}
-	if err := verifyBackupBytes(ctx, raw); err != nil {
+	if err := verifyBackup(ctx, path); err != nil {
 		return fmt.Errorf("backup verification failed: %w", err)
 	}
 	return nil
 }
 
-func verifyBackupBytes(ctx context.Context, raw []byte) error {
-	if len(raw) == 0 {
+func verifyBackup(ctx context.Context, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
 		return errors.New("backup is empty")
 	}
-	db, err := sql.Open("sqlite", "file::memory:")
+	db, err := sql.Open("sqlite", sqliteURI(path, "ro", readOnlyParams+"&immutable=1"))
 	if err != nil {
-		return fmt.Errorf("open in-memory database: %w", err)
+		return fmt.Errorf("open backup: %w", err)
 	}
 	defer func() { _ = db.Close() }()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("connect to in-memory database: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.Raw(func(driverConn any) error {
-		return driverConn.(interface{ Deserialize([]byte) error }).Deserialize(raw)
-	}); err != nil {
-		return fmt.Errorf("load backup: %w", err)
-	}
 
 	var integrity string
-	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); err != nil {
 		return fmt.Errorf("integrity_check: %w", err)
 	}
 	if integrity != "ok" {
 		return fmt.Errorf("integrity_check failed: %s", integrity)
 	}
 
-	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check;")
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}
