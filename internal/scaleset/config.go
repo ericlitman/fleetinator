@@ -96,7 +96,6 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 		}
 		if err == nil {
 			m.agents[h.Host] = agentClient{base: base, token: tokens[h.Host]}
-			m.slots += slots
 		} else if slots > 0 {
 			return nil, fmt.Errorf("host %s agent: %s", h.Host, auth.SanitizeError(err))
 		}

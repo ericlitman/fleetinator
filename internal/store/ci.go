@@ -37,7 +37,7 @@ type CIRequest struct {
 	ScaleSetName string
 	ScaleSetID   int
 	Resources    scorer.ResourceVector
-	Assigned     bool
+	Decision     scorer.Decision
 }
 
 type ciReservation struct {
@@ -46,13 +46,17 @@ type ciReservation struct {
 	ScaleSetID   int    `json:"scaleSetId"`
 }
 
-// OfferCI reserves real slots in order, after existing queue holds. Only assigned demand can queue.
-func (s *Store) OfferCI(ctx context.Context, requests []CIRequest, now time.Time, fleet Fleet, agingRate float64) error {
-	if len(requests) == 0 {
-		return nil
-	}
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		pending, _, err := readPending(ctx, tx)
+type CIPlan struct {
+	Queue    []allocator.Placement
+	Withdraw map[string]CIRunner
+	Offers   []CIRequest
+}
+
+// OfferCI applies the queue and scale set decisions against the same fleet snapshot.
+func (s *Store) OfferCI(ctx context.Context, now time.Time, fleet Fleet, plan func([]CIRunner, []scorer.Host, []allocator.Request) CIPlan) ([]CIRunner, error) {
+	var current []CIRunner
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		pending, lifecycles, err := readPending(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -60,14 +64,32 @@ func (s *Store) OfferCI(ctx context.Context, requests []CIRequest, now time.Time
 		if err != nil {
 			return err
 		}
-		_, hosts = allocator.Plan(pending, hosts, now, agingRate)
+		rows, err := ciRunners(ctx, tx)
+		if err != nil {
+			return err
+		}
+		p := plan(rows, hosts, pending)
+		if len(p.Withdraw)+len(p.Queue)+len(p.Offers) == 0 {
+			current = rows
+			return nil
+		}
+		for _, r := range p.Withdraw {
+			if err := releaseWorker(ctx, tx, r.WorkerID, WorkerExited, "withdrawn CI offer", now); err != nil {
+				return err
+			}
+		}
 		boots := make(map[string]string)
 		for _, h := range hosts {
 			if h.Report != nil {
 				boots[h.Config.Host] = h.Report.BootID
 			}
 		}
-		for _, offer := range requests {
+		for _, q := range p.Queue {
+			if err := persist(ctx, tx, q, lifecycles[q.Request.ID], boots[q.Decision.Host], now); err != nil {
+				return err
+			}
+		}
+		for _, offer := range p.Offers {
 			req, err := (ReservationRequest{
 				IdempotencyKey: fmt.Sprintf("ci:%d:%s", offer.ScaleSetID, uuid.NewString()),
 				BasePriority:   3, ResourceVector: offer.Resources,
@@ -75,30 +97,31 @@ func (s *Store) OfferCI(ctx context.Context, requests []CIRequest, now time.Time
 			if err != nil {
 				return err
 			}
-			r := allocator.Request{ID: newID("rsv"), BasePriority: req.BasePriority, CreatedAt: now, Resources: req.ResourceVector}
-			plan, next := allocator.Plan([]allocator.Request{r}, hosts, now, agingRate)
-			d := plan[0].Decision
-			if d.Outcome != scorer.OutcomePlaced && (!offer.Assigned || d.Outcome != scorer.OutcomeQueued) {
-				continue
-			}
-			hosts = next
 			data, err := json.Marshal(ciReservation{req, offer.ScaleSetName, offer.ScaleSetID})
 			if err != nil {
 				return err
 			}
+			r := allocator.Request{ID: newID("rsv"), BasePriority: req.BasePriority, CreatedAt: now, Resources: req.ResourceVector}
 			if err := insertReservation(ctx, tx, r.ID, req, data, now.UnixNano()); err != nil {
 				return err
 			}
-			if err := persist(ctx, tx, plan[0], req.Lifecycle, boots[d.Host], now); err != nil {
+			placement := allocator.Placement{Request: r, EffectivePriority: float64(r.BasePriority), Decision: offer.Decision}
+			if err := persist(ctx, tx, placement, req.Lifecycle, boots[offer.Decision.Host], now); err != nil {
 				return err
 			}
 		}
-		return nil
+		current, err = ciRunners(ctx, tx)
+		return err
 	})
+	return current, err
 }
 
 func (s *Store) CIRunners(ctx context.Context) ([]CIRunner, error) {
-	return queryAll(ctx, s.db, func(rows *sql.Rows) (r CIRunner, err error) {
+	return ciRunners(ctx, s.db)
+}
+
+func ciRunners(ctx context.Context, q querier) ([]CIRunner, error) {
+	return queryAll(ctx, q, func(rows *sql.Rows) (r CIRunner, err error) {
 		return r, rows.Scan(&r.WorkerID, &r.Host, &r.BootID, &r.SlotIndex, &r.LeaseID, &r.ReservationID, &r.WorkerState, &r.ScaleSetName, &r.ScaleSetID,
 			&r.State, &r.GitHubRunnerID, &r.RunnerName, &r.WorkflowRunID, &r.Repository, &r.JobID, &r.JobDisplayName, &r.EventName)
 	}, `SELECT w.id,w.host,w.boot_id,w.slot_index,r.lease_id,r.id,w.state,c.scale_set_name,c.scale_set_id,
@@ -155,7 +178,7 @@ func (s *Store) WithdrawCI(ctx context.Context, keep func(CIRunner) bool, now ti
 		switch r.State {
 		case "pending":
 			err = s.CancelPendingReservation(ctx, r.ReservationID, now)
-		case "offered":
+		case "offered", "issuing":
 			err = s.ReleaseCI(ctx, r, "scale set has no session", now)
 		}
 		if err != nil {
@@ -163,6 +186,13 @@ func (s *Store) WithdrawCI(ctx context.Context, keep func(CIRunner) bool, now ti
 		}
 	}
 	return nil
+}
+
+func (s *Store) HasUnackedExits(ctx context.Context, setID int, before time.Time) (bool, error) {
+	var waiting bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ci_runners
+		WHERE scale_set_id=? AND state IN ('exited','exitedPendingAck') AND exited_at < ?)`, setID, before.UnixNano()).Scan(&waiting)
+	return waiting, err
 }
 
 func (s *Store) AckExits(ctx context.Context, setID int, before time.Time) error {
@@ -240,10 +270,6 @@ func (s *Store) RecordCIJob(ctx context.Context, setID, runnerID int, name strin
 		}
 		return observe(ctx, tx, id, true, now)
 	})
-}
-
-func (s *Store) CIFleet(ctx context.Context, fleet Fleet) ([]scorer.Host, error) {
-	return occupiedFleet(ctx, s.db, fleet)
 }
 
 func (s *Store) CheckReap(ctx context.Context, r CIRunner) error {

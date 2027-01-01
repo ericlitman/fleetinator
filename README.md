@@ -186,7 +186,9 @@ A job can act as root on its host, because runner accounts belong to the `docker
 
 Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs.
 
-With `--webhook-listen`, the server also accepts signed `workflow_job` webhooks at `/fleetinator/github/webhook`, which add capacity sooner. Set the secret in `FLEETINATOR_GH_WEBHOOK_SECRET`.
+Queued reservations and assigned jobs take priority over idle offers. The server offers one available slot to each active scale set, rotating turns when slots are scarce.
+
+With `--webhook-listen`, the server also accepts signed `workflow_job` webhooks at `/fleetinator/github/webhook`, which give matching sets first turn and share any remaining slots among them. Set the secret in `FLEETINATOR_GH_WEBHOOK_SECRET`.
 
 ## Back up and restore
 

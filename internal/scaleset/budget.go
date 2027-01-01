@@ -3,7 +3,10 @@ package scaleset
 import (
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/ericlitman/fleetinator/internal/allocator"
+	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
 )
 
@@ -40,43 +43,156 @@ func PlanReconcile(d demand) plan {
 	return p
 }
 
-func BudgetCapacities(sets []demand, slots, cursor int, place func(set int) bool) []int {
-	target := make([]int, len(sets))
-	for i, d := range sets {
-		target[i] = max(0, d.assigned-d.live-d.exited-d.pending)
-		if d.unknown {
-			target[i] = d.offered
+func (m *Manager) soleHosts(hosts []scorer.Host, sets []demand, target []int, current int) map[string]int {
+	sole := make(map[string]int)
+	for i, s := range m.sets {
+		if i == current || sets[i].unopened || target[i] > 0 {
+			continue
 		}
-		slots -= d.live + d.pending
-		for range target[i] {
-			if place(i) {
-				slots--
+		d := scorer.Pick(s.cfg.request(s.id).Resources, hosts)
+		if d.Outcome == scorer.OutcomePlaced && !slices.ContainsFunc(d.Candidates[1:], func(c scorer.Candidate) bool { return c.Status == scorer.StatusEligible }) {
+			sole[d.Host]++
+		}
+	}
+	return sole
+}
+
+func slotTaken(h *scorer.Host, kind string, index int) bool {
+	return index > 0 && slices.ContainsFunc(h.Allocations, func(a scorer.Allocation) bool { return a.SlotKind == kind && a.SlotIndex == index })
+}
+
+func allocate(h *scorer.Host, req scorer.ResourceVector, index int, now time.Time) {
+	h.Allocations = append(h.Allocations, scorer.Allocation{
+		SlotKind: req.SlotKind, SlotIndex: index, CPUCores: req.CPUCores, MemGB: req.MemGB,
+		NeedsSimulator: req.NeedsSimulator, GrantedAt: now, PendingSample: true,
+	})
+}
+
+func reusableOffer(rows []store.CIRunner, offers map[string]store.CIRunner, h *scorer.Host, kind string) (store.CIRunner, bool) {
+	for _, r := range rows {
+		if _, ok := offers[r.LeaseID]; !ok || r.Host != h.Config.Host || r.WorkerState != store.WorkerStarting || r.BootID != h.Report.BootID || r.SlotIndex > h.Config.CISlots[kind] {
+			continue
+		}
+		if !slotTaken(h, kind, r.SlotIndex) {
+			return r, true
+		}
+	}
+	return store.CIRunner{}, false
+}
+
+func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []demand, pending []allocator.Request, now time.Time) (store.CIPlan, []int) {
+	p := store.CIPlan{Withdraw: make(map[string]store.CIRunner)}
+	queued := make(map[string]int)
+	for i, rs := range rows {
+		for _, r := range rs {
+			switch r.State {
+			case "offered":
+				p.Withdraw[r.LeaseID] = r
+			case "pending":
+				queued[r.ReservationID] = i
+			}
+		}
+	}
+	hosts = slices.Clone(hosts)
+	for i, h := range hosts {
+		hosts[i].Allocations = slices.DeleteFunc(slices.Clone(h.Allocations), func(a scorer.Allocation) bool { _, ok := p.Withdraw[a.LeaseID]; return ok })
+	}
+	p.Queue, hosts = allocator.Plan(pending, hosts, now, m.agingRate)
+	target := make([]int, len(sets))
+	next := m.cursor
+	for _, q := range p.Queue {
+		if i, ok := queued[q.Request.ID]; ok && q.Decision.Outcome == scorer.OutcomePlaced {
+			target[i]++
+			next = (i + 1) % len(sets)
+		}
+	}
+	byName := make(map[string]*scorer.Host, len(hosts))
+	for i := range hosts {
+		byName[hosts[i].Config.Host] = &hosts[i]
+	}
+	place := func(i int, assigned bool) bool {
+		s := m.sets[i]
+		req := s.cfg.request(s.id)
+		d := scorer.Pick(req.Resources, hosts)
+		if d.Outcome != scorer.OutcomePlaced {
+			if assigned && d.Outcome == scorer.OutcomeQueued {
+				req.Decision = d
+				p.Offers = append(p.Offers, req)
+			}
+			return false
+		}
+		var sole map[string]int
+		if len(d.Candidates) > 1 && d.Candidates[1].Status == scorer.StatusEligible {
+			sole = m.soleHosts(hosts, sets, target, i)
+		}
+		var lease string
+		for _, c := range d.Candidates {
+			if c.Status != scorer.StatusEligible {
+				break
+			}
+			if sole[c.Host] > sole[d.Host] {
+				continue
+			}
+			if sole[c.Host] < sole[d.Host] {
+				d.Host, d.SlotIndex, d.Score, lease = c.Host, c.SlotIndex, c.Score, ""
+			}
+			if lease == "" {
+				if r, ok := reusableOffer(rows[i], p.Withdraw, byName[c.Host], req.Resources.SlotKind); ok {
+					d.Host, d.SlotIndex, lease = r.Host, r.SlotIndex, r.LeaseID
+				}
+			}
+		}
+		if lease != "" {
+			delete(p.Withdraw, lease)
+		} else {
+			req.Decision = d
+			p.Offers = append(p.Offers, req)
+		}
+		allocate(byName[d.Host], req.Resources, d.SlotIndex, now)
+		target[i]++
+		if assigned {
+			next = (i + 1) % len(sets)
+		}
+		return true
+	}
+	for j := range sets {
+		i := (m.cursor + j) % len(sets)
+		d := sets[i]
+		if !d.unknown {
+			for range max(0, d.assigned-d.live-d.exited-d.pending) {
+				place(i, true)
 			}
 		}
 	}
 	for _, hint := range []bool{true, false} {
 		for j := range sets {
-			i := (cursor + j) % len(sets)
-			if slots > 0 && !sets[i].unopened && sets[i].hint == hint && PlanReconcile(sets[i]).reap == 0 && (!sets[i].unknown || target[i] == 0) && place(i) {
-				target[i]++
-				slots--
+			i := (next + j) % len(sets)
+			d := sets[i]
+			if d.unopened || d.hint != hint || PlanReconcile(d).reap > 0 {
+				continue
+			}
+			count := 1
+			if d.unknown {
+				count = max(1, d.offered)
+			}
+			for range count {
+				if !place(i, false) {
+					break
+				}
 			}
 		}
 	}
-	for slots > 0 {
-		before := slots
+	for more := true; more; {
+		more = false
 		for j := range sets {
-			i := (cursor + j) % len(sets)
-			if slots > 0 && sets[i].hint && !sets[i].unknown && PlanReconcile(sets[i]).reap == 0 && place(i) {
-				target[i]++
-				slots--
+			i := (next + j) % len(sets)
+			d := sets[i]
+			if d.hint && !d.unknown && PlanReconcile(d).reap == 0 && place(i, false) {
+				more = true
 			}
 		}
-		if before == slots {
-			break
-		}
 	}
-	return target
+	return p, target
 }
 
 func summarize(rows []store.CIRunner, assigned int, hint bool) demand {
