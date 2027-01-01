@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
+	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -130,12 +132,17 @@ func (s *Server) handleForceRelease(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConfirmExit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	host, err := s.store.WorkerHost(r.Context(), id)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	unknown := errors.Is(err, store.ErrNotFound)
+	if err != nil && !unknown {
 		s.writeStoreError(w, err)
 		return
 	}
-	if err != nil || !s.authorized(r, host) {
+	if !slices.ContainsFunc(s.reg.Hosts, func(h registry.HostConfig) bool { return (unknown || h.Host == host) && s.authorized(r, h.Host) }) {
 		writeUnauthorized(w)
+		return
+	}
+	if unknown {
+		s.writeStoreError(w, err)
 		return
 	}
 	res, err := s.store.ConfirmExit(r.Context(), id, s.cfg.Now())

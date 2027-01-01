@@ -38,7 +38,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | `GET /v1/reservations/{id}` | Returns the current reservation |
 | `POST /v1/assignments/{id}/heartbeat` | Keeps a `heartbeat` assignment active |
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
-| `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup |
+| `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup. HTTP `404` means that the server holds no such worker, so the host frees its own slot |
 | `POST /v1/workers/{id}/force-release` | Frees a worker slot without host confirmation |
 | `POST /v1/pick` | Previews where a new request would go after every queued one, and records nothing |
 | `POST /v1/hosts/{host}/drain`, `/undrain` | Stops or allows new placements on a host |
