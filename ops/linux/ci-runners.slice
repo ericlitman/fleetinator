@@ -1,0 +1,9 @@
+[Unit]
+Description=CI runner slots
+
+[Slice]
+CPUWeight=20
+IOWeight=20
+CPUQuota=1200%
+MemoryHigh=20G
+MemoryMax=26G

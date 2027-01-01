@@ -285,6 +285,8 @@ func unhealthyReason(req ResourceVector, h Host) string {
 	}
 	rep := h.Report
 	switch {
+	case h.Config.OS == "linux" && rep.DockerError != "" && slices.Contains(req.RequiredCapabilities, "containers"):
+		return "docker error: " + rep.DockerError
 	case h.Drained:
 		return "host is drained"
 	case slices.ContainsFunc(h.Allocations, func(a Allocation) bool { return a.Unknown }):

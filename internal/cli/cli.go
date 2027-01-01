@@ -184,6 +184,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
+	listen := fs.String("listen", "", "loopback address for Linux CI supervision")
 	defaultHost, _ := os.Hostname()
 	defaultHost, _, _ = strings.Cut(defaultHost, ".")
 	host := fs.String("host", defaultHost, "short fleet host name")
@@ -202,6 +203,7 @@ func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	ag, err := agent.New(agent.Config{
+		Listen:      *listen,
 		Host:        *host,
 		ServerURL:   *serverURL,
 		Token:       token,

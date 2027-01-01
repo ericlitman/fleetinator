@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 const ReportInterval = 5 * time.Second
 
 type Config struct {
+	Listen    string
 	Host      string
 	ServerURL string
 	Token     string
@@ -32,6 +34,7 @@ type Config struct {
 }
 
 type Agent struct {
+	workers   func(context.Context) []telemetry.WorkerReport
 	cfg       Config
 	endpoint  string
 	collector *telemetry.Collector
@@ -70,7 +73,7 @@ func New(cfg Config) (*Agent, error) {
 	return &Agent{
 		cfg:       cfg,
 		endpoint:  endpoint,
-		collector: &telemetry.Collector{Host: cfg.Host, SimlockPath: cfg.SimlockPath},
+		collector: &telemetry.Collector{Host: cfg.Host, SimlockPath: cfg.SimlockPath, SuperviseCI: cfg.Listen != ""},
 		client:    client,
 		log:       cfg.Logger,
 	}, nil
@@ -103,10 +106,44 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 	collectCtx, cancel := context.WithTimeout(ctx, ReportInterval)
 	defer cancel()
 	rep := a.collector.Collect(collectCtx)
+	if a.workers != nil {
+		rep.CISupervised = true
+		rep.Workers = a.workers(ctx)
+	}
 	return rep, a.postReport(ctx, rep)
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	if a.cfg.Listen == "" {
+		return a.report(ctx)
+	}
+	host, _, err := net.SplitHostPort(a.cfg.Listen)
+	if err != nil || !auth.IsLoopbackHost(host) {
+		return errors.New("agent listen requires a loopback IP and port")
+	}
+	handler, err := a.supervise(ctx)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", a.cfg.Listen)
+	if err != nil {
+		return err
+	}
+	srv := http.Server{Handler: handler, ReadHeaderTimeout: ReportInterval, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		_ = a.report(run)
+		_ = srv.Close()
+	}()
+	err = srv.Serve(listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (a *Agent) report(ctx context.Context) error {
 	for {
 		start := time.Now()
 		if _, err := a.SendOnce(ctx); err != nil && ctx.Err() == nil {

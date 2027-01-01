@@ -13,7 +13,8 @@ import (
 )
 
 type Collector struct {
-	Host string
+	SuperviseCI bool
+	Host        string
 	// SimlockPath overrides the search for the macOS simlock binary.
 	SimlockPath string
 	prevCPU     cpuSample
