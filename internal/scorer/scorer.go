@@ -270,7 +270,7 @@ func impossibleReason(req ResourceVector, h Host) string {
 }
 
 func hasCapability(cfg registry.HostConfig, capability string) bool {
-	return capability == cfg.OS ||
+	return capability == cfg.OS || capability == "fleetinator-ci" && cfg.OS == "linux" ||
 		capability == "containers" && cfg.Containers ||
 		slices.Contains(cfg.Capabilities, capability)
 }
@@ -285,6 +285,8 @@ func unhealthyReason(req ResourceVector, h Host) string {
 	}
 	rep := h.Report
 	switch {
+	case slices.Contains(req.RequiredCapabilities, "fleetinator-ci") && !rep.CISupervised:
+		return "CI supervision is disabled"
 	case h.Config.OS == "linux" && rep.DockerError != "" && slices.Contains(req.RequiredCapabilities, "containers"):
 		return "docker error: " + rep.DockerError
 	case h.Drained:

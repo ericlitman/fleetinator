@@ -46,6 +46,23 @@ CREATE TABLE IF NOT EXISTS workers (
 CREATE UNIQUE INDEX IF NOT EXISTS workers_live_slot ON workers(host, slot_kind, slot_index)
 	WHERE state IN ('starting', 'running', 'draining', 'unknown');
 
+CREATE TABLE IF NOT EXISTS ci_runners (
+	worker_id TEXT PRIMARY KEY REFERENCES workers(id),
+	scale_set_name TEXT NOT NULL,
+	scale_set_id INTEGER NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('offered', 'issuing', 'starting', 'running', 'reaping', 'cleaning', 'exited', 'exitedPendingAck', 'retired', 'done')),
+	github_runner_id INTEGER NOT NULL DEFAULT 0,
+	runner_name TEXT NOT NULL UNIQUE,
+	workflow_run_id INTEGER NOT NULL DEFAULT 0,
+	repository TEXT NOT NULL DEFAULT '',
+	job_id TEXT NOT NULL DEFAULT '',
+	job_display_name TEXT NOT NULL DEFAULT '',
+	event_name TEXT NOT NULL DEFAULT '',
+	exited_at INTEGER,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ci_runners_open ON ci_runners(scale_set_id) WHERE state <> 'done';
+
 CREATE TABLE IF NOT EXISTS assignments (
 	id             TEXT PRIMARY KEY,
 	reservation_id TEXT NOT NULL UNIQUE REFERENCES reservations(id),

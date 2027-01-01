@@ -12,8 +12,8 @@ CGO_ENABLED=0 go build .
 
 ## Subcommands
 
-- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> [--aging-rate <levels per second>]`
-- `fleetinator agent --host <name> --server <url> --token-file <host.token> [--simlock <path>]`
+- `fleetinator server --hosts <hosts.json> --tokens <tokens.json> [--aging-rate <levels per second>] [--scalesets <scalesets.json>] [--webhook-listen <loopback address>]`
+- `fleetinator agent --host <name> --server <url> --token-file <host.token> [--simlock <path>] [--listen <loopback address>]`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
 - `fleetinator pick --workload <kind> [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--os any|linux|darwin] [--json]`
 - `fleetinator decisions [--host <host>] [--limit <n>] [--json]`
@@ -38,7 +38,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | `GET /v1/reservations/{id}` | Returns the current reservation |
 | `POST /v1/assignments/{id}/heartbeat` | Keeps a `heartbeat` assignment active |
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
-| `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup |
+| `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup. HTTP `404` means that the server holds no such worker, so the host frees its own slot |
 | `POST /v1/workers/{id}/force-release` | Frees a worker slot without host confirmation |
 | `POST /v1/pick` | Previews where a new request would go after every queued one, and records nothing |
 | `POST /v1/hosts/{host}/drain`, `/undrain` | Stops or allows new placements on a host |
@@ -145,6 +145,50 @@ Create the log file with mode `0600`, then load the agent:
 install -m 600 /dev/null ~/Library/Logs/fleetinator-agent.log
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fleetinator-agent.plist
 ```
+
+## Run GitHub Actions jobs on Linux hosts
+
+The server can run an organization's GitHub Actions jobs on Linux hosts through runner scale sets. Each job gets a new runner in a free slot.
+
+A job can act as root on its host, because runner accounts belong to the `docker` group. Use a runner group that only trusted repositories can use.
+
+1. On each x86_64 host with Docker installed, create the slots:
+
+   ```sh
+   sudo ops/linux/setup.sh "$USER" 2
+   ```
+
+   Runner self-update is off. GitHub stops sending jobs to a runner 30 days after a newer release, so update the runner within that time:
+
+   1. Update `version` and `digest` in `setup.sh`.
+   2. Run `fleetinator drain <host>`.
+   3. Wait until no CI job runs on the host.
+   4. Run `setup.sh` again.
+   5. Run `fleetinator undrain <host>`.
+
+2. Add `--listen 127.0.0.1:8326` to the agent's command, put TLS in front of it and restart the agent:
+
+   ```sh
+   tailscale serve --bg --https=8326 http://127.0.0.1:8326
+   ```
+
+3. In `hosts.json`, set `agentUrl` to `https://<host>:8326`, `containers` to `true` and `ciSlots` to `{"ci-linux": 2}` for that host.
+
+4. Create a GitHub App with the organization permission "Self-hosted runners: Read and write", and install it. Describe the scale sets in a file:
+
+   ```json
+   {"organization": "my-org", "clientId": "Iv1.abc", "installationId": 123, "scaleSets": [
+     {"name": "linux", "runnerGroup": "my-group", "labels": ["linux-ci"], "cpuCores": 4, "memGb": 5}
+   ]}
+   ```
+
+5. Start the server with `--scalesets <file>` and the App's private key in `FLEETINATOR_GH_APP_PRIVATE_KEY`.
+
+Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs.
+
+Queued reservations and assigned jobs take priority over idle offers. The server offers one available slot to each active scale set, rotating turns when slots are scarce.
+
+With `--webhook-listen`, the server also accepts signed `workflow_job` webhooks at `/fleetinator/github/webhook`, which give matching sets first turn and share any remaining slots among them. Set the secret in `FLEETINATOR_GH_WEBHOOK_SECRET`.
 
 ## Back up and restore
 

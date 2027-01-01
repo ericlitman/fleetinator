@@ -138,6 +138,8 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	hostsPath := fs.String("hosts", "", hostsFileUsage)
 	tokensPath := fs.String("tokens", "", "path to per-host bearer tokens JSON (mode 0600 in 0700 dir)")
+	setsPath := fs.String("scalesets", "", "scale set configuration JSON")
+	webhook := fs.String("webhook-listen", "", "loopback address for signed GitHub workflow_job hints")
 	agingRate := fs.Float64("aging-rate", 1.0/60, "priority levels a queued request gains per second of waiting")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
@@ -164,10 +166,12 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 	cache := telemetry.NewCache(nil)
 	srv, err := server.New(server.Config{
-		HostsPath:  *hostsPath,
-		TokensPath: *tokensPath,
-		AgingRate:  *agingRate,
-		Logger:     logger,
+		HostsPath:     *hostsPath,
+		ScaleSetsPath: *setsPath,
+		WebhookListen: *webhook,
+		TokensPath:    *tokensPath,
+		AgingRate:     *agingRate,
+		Logger:        logger,
 	}, st, cache)
 	if err != nil {
 		return err

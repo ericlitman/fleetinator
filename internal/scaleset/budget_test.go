@@ -1,0 +1,137 @@
+package scaleset
+
+import (
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/ericlitman/fleetinator/internal/allocator"
+	"github.com/ericlitman/fleetinator/internal/registry"
+	"github.com/ericlitman/fleetinator/internal/scorer"
+	"github.com/ericlitman/fleetinator/internal/store"
+	"github.com/ericlitman/fleetinator/internal/telemetry"
+)
+
+func TestBudgetCapacities(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sets          []demand
+		slots, cursor int
+		want          []int
+		unplaceable   []int
+		queued        bool
+		order         []int
+	}{
+		{"unknown statistics keep offers", []demand{{offered: 2, live: 1, unknown: true}}, 4, 0, []int{2}, nil, false, nil},
+		{"withdraw before reap", []demand{{offered: 1, live: 1, hint: true}}, 2, 0, []int{0}, nil, false, nil},
+		{"no slots", []demand{{}, {}}, 0, 0, []int{0, 0}, nil, false, nil},
+		{"one probe each", []demand{{}, {}}, 6, 0, []int{1, 1}, nil, false, nil},
+		{"rotate scarce slot", []demand{{offered: 1}, {}}, 1, 1, []int{0, 1}, nil, false, nil},
+		{"hint precedes probe", []demand{{}, {hint: true}}, 1, 0, []int{0, 1}, nil, false, nil},
+		{"hint keeps other probe", []demand{{hint: true}, {}}, 4, 1, []int{3, 1}, nil, false, nil},
+		{"occupied slot", []demand{{live: 1, assigned: 1}, {hint: true}}, 2, 0, []int{0, 1}, nil, false, nil},
+		{"unfilled assignments before hints", []demand{{assigned: 2}, {hint: true}}, 2, 1, []int{2, 0}, nil, false, nil},
+		{"unplaceable probe yields the slot", []demand{{}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
+		{"unplaceable hint yields the slot", []demand{{hint: true}, {}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
+		{"unplaceable assignment leaves the slot", []demand{{assigned: 1}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
+		{"ordinary queue displaces probe", []demand{{offered: 1}}, 1, 0, []int{0}, nil, true, nil},
+		{"hostless pending leaves probe", []demand{{assigned: 1, pending: 1}, {}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
+		{"assignment turns cursor before probes", []demand{{assigned: 1}, {}}, 2, 0, []int{1, 1}, nil, false, nil},
+		{"hint determines placement order", []demand{{}, {hint: true}}, 2, 0, []int{1, 1}, nil, false, []int{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Manager{cursor: tc.cursor}
+			h := scorer.Host{
+				Config:    registry.HostConfig{Host: "host", OS: "linux", AlwaysOn: true, Containers: true, Weight: 1, TotalCPUCores: 8, TotalMemGB: 10, CapacityUnits: tc.slots, HeavyRunSlots: 1, CISlots: map[string]int{"ci-linux": tc.slots}},
+				Freshness: telemetry.FreshnessFresh,
+				Report:    &telemetry.HostReport{BootID: "boot", CISupervised: true, CPUUsedPercent: new(0.0), MemAvailRatio: new(1.0), MemAvailGB: new(8.0), Disks: []telemetry.DiskVolume{{FreeGB: 100}}},
+			}
+			rows := make([][]store.CIRunner, len(tc.sets))
+			var pending []allocator.Request
+			if tc.queued {
+				pending = append(pending, allocator.Request{Resources: scorer.ResourceVector{MemGB: 8}})
+			}
+			for i, d := range tc.sets {
+				cfg := setConfig{CPUCores: 1, MemGB: 1}
+				if slices.Contains(tc.unplaceable, i) {
+					cfg.MemGB = 9
+				}
+				m.sets = append(m.sets, &scaleSet{id: i + 1, cfg: cfg})
+				for k := range d.live + d.offered {
+					slot := len(h.Allocations) + 1
+					lease := strconv.Itoa(slot)
+					h.Allocations = append(h.Allocations, scorer.Allocation{SlotKind: "ci-linux", SlotIndex: slot, LeaseID: lease})
+					if k >= d.live {
+						rows[i] = append(rows[i], store.CIRunner{WorkerIdentity: telemetry.WorkerIdentity{Host: "host", BootID: "boot", SlotIndex: slot, LeaseID: lease}, State: "offered", WorkerState: store.WorkerStarting, ScaleSetID: i + 1})
+					}
+				}
+				for range d.pending {
+					id := strconv.Itoa(len(pending) + 1)
+					rows[i] = append(rows[i], store.CIRunner{State: "pending", ReservationID: id})
+					pending = append(pending, allocator.Request{ID: id, Resources: cfg.request(i + 1).Resources})
+				}
+			}
+			p, got := m.budget([]scorer.Host{h}, rows, tc.sets, pending, time.Now())
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			if tc.order != nil {
+				var order []int
+				for _, r := range p.Offers {
+					order = append(order, r.ScaleSetID-1)
+				}
+				if !slices.Equal(order, tc.order) {
+					t.Fatalf("placed %v, want %v", order, tc.order)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanReconcile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		assigned int
+		states   []string
+		want     plan
+	}{
+		{"promote existing offer", 1, []string{"offered"}, plan{spawn: 1}},
+		{"unknown spawn", 1, []string{"issuing", "offered"}, plan{}},
+		{"surplus pending behind an offer", 1, []string{"offered", "pending"}, plan{spawn: 1, cancel: 1}},
+		{"pending cancellation", 0, []string{"pending", "starting"}, plan{cancel: 1}},
+		{"defer until pickup", 1, []string{"starting", "starting"}, plan{}},
+		{"idle surplus", 1, []string{"running", "starting"}, plan{reap: 1}},
+		{"completion while cleaning", 1, []string{"cleaning", "offered"}, plan{spawn: 1}},
+		{"exit awaiting completion", 1, []string{"exitedPendingAck", "offered"}, plan{}},
+		{"local exit before broker", 2, []string{"exited", "offered", "offered"}, plan{spawn: 1}},
+		{"replayed completion", 0, []string{"cleaning", "reaping", "running"}, plan{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rows []store.CIRunner
+			for _, state := range tc.states {
+				rows = append(rows, store.CIRunner{State: state})
+			}
+			if got := PlanReconcile(summarize(rows, tc.assigned, false)); got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchLabels(t *testing.T) {
+	labels := []string{"linux", "linux-test"}
+	for _, tc := range []struct {
+		requested    []string
+		equal, match bool
+	}{
+		{[]string{"LINUX-Test", "linux"}, true, true},
+		{[]string{"linux-test"}, false, true},
+		{[]string{"linux", "linux-extra"}, false, false},
+		{nil, false, false},
+	} {
+		if MatchLabels(labels, tc.requested) != tc.equal || matchesJob(labels, tc.requested) != tc.match {
+			t.Errorf("unexpected label match for %v", tc.requested)
+		}
+	}
+}

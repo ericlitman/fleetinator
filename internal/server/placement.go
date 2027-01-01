@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
+	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -47,7 +49,11 @@ func (s *Server) Reconcile(ctx context.Context) error {
 			return fmt.Errorf("mark silent work: %w", err)
 		}
 	}
-	return s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
+	err := s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
+	if err == nil && s.ci != nil {
+		s.ci.Wake()
+	}
+	return err
 }
 
 func (s *Server) hostLastSeen(host string) (time.Time, bool) {
@@ -89,6 +95,9 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.ci != nil {
+		s.ci.Wake()
+	}
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
@@ -123,12 +132,17 @@ func (s *Server) handleForceRelease(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConfirmExit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	host, err := s.store.WorkerHost(r.Context(), id)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	unknown := errors.Is(err, store.ErrNotFound)
+	if err != nil && !unknown {
 		s.writeStoreError(w, err)
 		return
 	}
-	if err != nil || !s.authorized(r, host) {
+	if !slices.ContainsFunc(s.reg.Hosts, func(h registry.HostConfig) bool { return (unknown || h.Host == host) && s.authorized(r, h.Host) }) {
 		writeUnauthorized(w)
+		return
+	}
+	if unknown {
+		s.writeStoreError(w, err)
 		return
 	}
 	res, err := s.store.ConfirmExit(r.Context(), id, s.cfg.Now())
@@ -177,6 +191,9 @@ func (s *Server) setDrained(w http.ResponseWriter, r *http.Request, drained bool
 	if err := apply(host); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if drained && s.ci != nil {
+		s.ci.Wake()
 	}
 	if !drained {
 		s.reconcile(r.Context())

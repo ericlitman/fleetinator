@@ -229,13 +229,8 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() 
 		}
 		id, created = newID("rsv"), true
 		createdAt := now().UnixNano()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO reservations
-			(id, idempotency_key, request_hash, workload_kind, base_priority, slot_kind, cpu_cores, mem_gb, sim_user,
-			 needs_simulator, worktree_path, retained_host, overflow, state, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, req.IdempotencyKey, string(canonical), req.WorkloadKind, req.BasePriority, req.SlotKind, req.CPUCores, req.MemGB, req.SimUser,
-			req.NeedsSimulator, req.WorktreePath, req.RetainedHost, req.Overflow, StatePending, createdAt, createdAt); err != nil {
-			return fmt.Errorf("insert reservation: %w", err)
+		if err := insertReservation(ctx, tx, id, req, canonical, createdAt); err != nil {
+			return err
 		}
 		if err := dispatch(ctx, tx, now, fleet, agingRate); err != nil {
 			return err
@@ -247,6 +242,18 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() 
 		return Reservation{}, false, err
 	}
 	return res, created, nil
+}
+
+func insertReservation(ctx context.Context, tx *sql.Tx, id string, req ReservationRequest, canonical []byte, createdAt int64) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO reservations
+			(id, idempotency_key, request_hash, workload_kind, base_priority, slot_kind, cpu_cores, mem_gb, sim_user,
+			 needs_simulator, worktree_path, retained_host, overflow, state, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, req.IdempotencyKey, string(canonical), req.WorkloadKind, req.BasePriority, req.SlotKind, req.CPUCores, req.MemGB, req.SimUser,
+		req.NeedsSimulator, req.WorktreePath, req.RetainedHost, req.Overflow, StatePending, createdAt, createdAt); err != nil {
+		return fmt.Errorf("insert reservation: %w", err)
+	}
+	return nil
 }
 
 // Dispatch runs one placement pass over every pending reservation.
@@ -369,12 +376,32 @@ func grant(ctx context.Context, tx *sql.Tx, p allocator.Placement, lifecycle Lif
 	case LifecycleWorkerBacked:
 		state = StateGranted
 		worker := newID("wrk")
+		var ci ciReservation
+		if slices.Contains(p.Request.Resources.RequiredCapabilities, "fleetinator-ci") {
+			var canonical string
+			if err := tx.QueryRowContext(ctx, "SELECT request_hash FROM reservations WHERE id = ?", id).Scan(&canonical); err != nil {
+				return err
+			}
+			if err := json.Unmarshal([]byte(canonical), &ci); err != nil {
+				return err
+			}
+			if ci.ScaleSetID > 0 {
+				leaseID = ci.IdempotencyKey
+			}
+		}
 		workerID = &worker
 		if _, err := tx.ExecContext(ctx, `INSERT INTO workers
 			(id, host, slot_kind, slot_index, boot_id, reservation_id, state, last_heartbeat_at, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			worker, d.Host, p.Request.Resources.SlotKind, d.SlotIndex, bootID, id, WorkerStarting, ts, ts, ts); err != nil {
 			return err
+		}
+		if ci.ScaleSetID > 0 {
+			name := fmt.Sprintf("%s-slot-%d-%s", d.Host, d.SlotIndex, worker[4:16])
+			if _, err := tx.ExecContext(ctx, `INSERT INTO ci_runners (worker_id, scale_set_name, scale_set_id, state, runner_name, updated_at)
+				VALUES (?, ?, ?, 'offered', ?, ?)`, worker, ci.ScaleSetName, ci.ScaleSetID, name, ts); err != nil {
+				return err
+			}
 		}
 	case LifecycleHeartbeat:
 		expiry := ts + int64(telemetry.SilentAfter)
@@ -409,7 +436,7 @@ func occupiedFleet(ctx context.Context, q querier, fleet Fleet) ([]scorer.Host, 
 		o := occupancy[hosts[i].Config.Host]
 		hosts[i].Drained, hosts[i].Allocations = o.Drained, o.Allocations
 		for j := range o.Allocations {
-			o.Allocations[j].PendingSample = !o.Allocations[j].GrantedAt.Before(hosts[i].ReceivedAt)
+			o.Allocations[j].PendingSample = o.Allocations[j].PendingSample || !o.Allocations[j].GrantedAt.Before(hosts[i].ReceivedAt)
 		}
 	}
 	return hosts, nil
@@ -422,11 +449,13 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	}
 	allocations, err := queryAll(ctx, q, func(rows *sql.Rows) (a hostAllocation, err error) {
 		var grantedAt int64
-		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt)
+		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt, &a.PendingSample)
 		a.GrantedAt = fromNanos(grantedAt)
 		return a, err
-	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at
+	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at,
+		COALESCE(c.state IN ('offered','issuing','starting'), 0)
 		FROM reservations r JOIN assignments a ON a.reservation_id = r.id
+		LEFT JOIN ci_runners c ON c.worker_id = r.worker_id
 		WHERE r.state IN ('granted', 'active', 'unknown')`)
 	if err != nil {
 		return nil, fmt.Errorf("read allocations: %w", err)
@@ -586,6 +615,11 @@ func releaseWorker(ctx context.Context, tx *sql.Tx, workerID string, final Worke
 	if err := setReleased(ctx, tx, reservationID, now); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ci_runners SET exited_at = ?1, updated_at = ?1, state = CASE
+		WHEN state IN ('offered','cleaning','reaping') THEN 'done'
+		ELSE 'exited' END WHERE worker_id = ?2`, now.UnixNano(), workerID); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO placement_decisions
 		(reservation_id, workload_kind, selected_host, outcome, effective_priority, score, candidates_json, reason, created_at)
 		SELECT id, workload_kind, host, ?, base_priority, 0, '[]', ?, ? FROM reservations WHERE id = ?`,
@@ -661,7 +695,8 @@ func (s *Store) MarkSilent(ctx context.Context, now time.Time, hostLastSeen func
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		rows, err := queryAll(ctx, tx, func(rows *sql.Rows) (l live, err error) {
 			return l, rows.Scan(&l.reservationID, &l.host, &l.lifecycle, &l.expiresAt)
-		}, `SELECT reservation_id, host, lifecycle, expires_at FROM assignments WHERE state = 'active'`)
+		}, `SELECT reservation_id, host, lifecycle, expires_at FROM assignments a WHERE state = 'active'
+			AND NOT EXISTS (SELECT 1 FROM ci_runners c WHERE c.worker_id=a.worker_id AND c.state='offered')`)
 		if err != nil {
 			return err
 		}

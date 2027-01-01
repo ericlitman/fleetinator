@@ -152,7 +152,7 @@ func (a *Agent) confirmExit(ctx context.Context, id string) error {
 		return errors.New(auth.SanitizeError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
 		return fmt.Errorf("confirm-exit returned %d", resp.StatusCode)
 	}
 	return nil
