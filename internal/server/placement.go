@@ -47,7 +47,11 @@ func (s *Server) Reconcile(ctx context.Context) error {
 			return fmt.Errorf("mark silent work: %w", err)
 		}
 	}
-	return s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
+	err := s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
+	if err == nil && s.ci != nil {
+		s.ci.Wake()
+	}
+	return err
 }
 
 func (s *Server) hostLastSeen(host string) (time.Time, bool) {
@@ -88,6 +92,9 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.ci != nil {
+		s.ci.Wake()
 	}
 	status := http.StatusOK
 	if created {
@@ -177,6 +184,9 @@ func (s *Server) setDrained(w http.ResponseWriter, r *http.Request, drained bool
 	if err := apply(host); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if drained && s.ci != nil {
+		s.ci.Wake()
 	}
 	if !drained {
 		s.reconcile(r.Context())

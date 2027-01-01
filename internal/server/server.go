@@ -6,11 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/registry"
+	"github.com/ericlitman/fleetinator/internal/scaleset"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -30,8 +33,10 @@ const (
 )
 
 type Config struct {
-	HostsPath  string
-	TokensPath string
+	ScaleSetsPath string
+	WebhookListen string
+	HostsPath     string
+	TokensPath    string
 	// AgingRate is how many priority levels a queued request gains per second of waiting.
 	AgingRate float64
 	Now       func() time.Time
@@ -39,6 +44,8 @@ type Config struct {
 }
 
 type Server struct {
+	ci        *scaleset.Manager
+	webhook   http.Handler
 	cfg       Config
 	store     *store.Store
 	cache     *telemetry.Cache
@@ -71,7 +78,24 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now(), reg: reg, tokens: tokens}, nil
+	s := &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now(), reg: reg, tokens: tokens}
+	if cfg.ScaleSetsPath != "" {
+		s.ci, err = scaleset.New(cfg.ScaleSetsPath, reg, tokens, st, s.fleet, cfg.AgingRate, cfg.Logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.WebhookListen != "" {
+		host, _, err := net.SplitHostPort(cfg.WebhookListen)
+		if s.ci == nil || err != nil || !auth.IsLoopbackHost(host) {
+			return nil, errors.New("webhook listener requires scale sets and a loopback IP and port")
+		}
+		s.webhook, err = s.ci.Webhook()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -120,6 +144,7 @@ type HostStatus struct {
 }
 
 type StatusResponse struct {
+	CIRunners   []store.CIRunner           `json:"ciRunners,omitempty"`
 	GeneratedAt time.Time                  `json:"generatedAt"`
 	Shhwitch    telemetry.ShhwitchSnapshot `json:"shhwitch"`
 	Hosts       []HostStatus               `json:"hosts"`
@@ -203,7 +228,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		hosts = append(hosts, hs)
 	}
+	var runners []store.CIRunner
+	if s.ci != nil {
+		runners, err = s.store.CIRunners(r.Context())
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, StatusResponse{
+		CIRunners:   runners,
 		GeneratedAt: s.cfg.Now().UTC(),
 		Shhwitch:    shh,
 		Hosts:       hosts,
@@ -250,32 +284,53 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if released > 0 {
 		s.cfg.Logger.Warn("released workers from before a host reboot", "host", host, "count", released)
 	}
+	if s.ci != nil {
+		if err := s.store.ObserveCI(r.Context(), *report, s.cfg.Now()); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		s.ci.Wake()
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "host": host})
 }
 
 func (s *Server) RunHTTP(ctx context.Context, addr string) error {
-	httpSrv := &http.Server{
-		Addr:              addr,
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-	go s.reconcileLoop(ctx)
-	errCh := make(chan error, 1)
-	go func() {
-		err := httpSrv.ListenAndServe()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	errCh := make(chan error, 2)
+	serve := func(addr string, handler http.Handler) {
+		srv := &http.Server{
+			Addr:              addr,
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		}
-		close(errCh)
-	}()
+		wg.Go(func() {
+			err := srv.ListenAndServe()
+			if !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		})
+		wg.Go(func() {
+			<-ctx.Done()
+			shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			_ = srv.Shutdown(shutdown)
+		})
+	}
+	wg.Go(func() { s.reconcileLoop(ctx) })
+	serve(addr, s.Handler())
+	if s.webhook != nil {
+		serve(s.cfg.WebhookListen, s.webhook)
+	}
+	if s.ci != nil {
+		wg.Go(func() { s.ci.Run(ctx) })
+	}
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
 		return nil
 	case err := <-errCh:
 		return err
