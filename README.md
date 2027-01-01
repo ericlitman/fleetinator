@@ -184,7 +184,7 @@ A job can act as root on its host, because runner accounts belong to the `docker
 
 5. Start the server with `--scalesets <file>` and the App's private key in `FLEETINATOR_GH_APP_PRIVATE_KEY`.
 
-Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs.
+Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs. Each job has its own empty `/tmp`. Docker containers mount paths from the host's `/tmp` instead, so mount files from `$RUNNER_TEMP`.
 
 Queued reservations and assigned jobs take priority over idle offers. The server offers one available slot to each active scale set, rotating turns when slots are scarce.
 
