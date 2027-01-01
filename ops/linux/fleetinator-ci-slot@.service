@@ -11,6 +11,7 @@ Slice=ci-runners.slice
 WorkingDirectory=/var/lib/fleetinator/ci-slots/%i/runner
 Environment=HOME=/var/lib/fleetinator/ci-slots/%i/home
 EnvironmentFile=/run/fleetinator-ci/slot-%i.env
+PrivateTmp=yes
 LoadCredential=jitconfig:/run/fleetinator-ci/slot-%i.jit
 ExecStartPre=+/usr/local/libexec/fleetinator-ci-clean.sh
 ExecStart=/usr/local/libexec/fleetinator-ci-launch.sh
