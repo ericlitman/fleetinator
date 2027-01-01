@@ -187,7 +187,7 @@ func runPick(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.StringVar(&req.SlotKind, "slot-kind", "", "physical worker slot kind")
 	fs.StringVar(&req.SimUser, "sim-user", "", "required macOS simulator user")
 	fs.StringVar(&req.RetainedHost, "retained-host", "", "pin the workload to this host")
-	fs.Func("os", "required OS: any (default, Linux first), linux or darwin", req.OS.Set)
+	fs.StringVar(&req.OS, "os", "any", "required OS: any (Linux first), linux or darwin")
 	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
 		return err
 	}

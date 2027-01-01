@@ -75,7 +75,7 @@ func TestBenchmarkWeightingGolden(t *testing.T) {
 		idleHost("studio", "darwin", 2720, 21800),
 		idleHost("bee", "linux", 2652, 15182),
 	}
-	for os, want := range map[OS]map[string]float64{
+	for os, want := range map[string]map[string]float64{
 		"any":    {"mini": 1114894.2326516898, "studio": 770038.9600533209, "bee": 634528.6754749544},
 		"darwin": {"mini": 835325.7325374311, "studio": 563546.245038514, "bee": 0},
 	} {

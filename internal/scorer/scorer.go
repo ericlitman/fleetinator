@@ -2,7 +2,6 @@ package scorer
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,27 +21,6 @@ const (
 	defaultDiskFloorGB = 40
 )
 
-type OS string
-
-func (o *OS) Set(value string) error {
-	if value == "" {
-		return errors.New("os cannot be empty")
-	}
-	if value == "any" {
-		value = ""
-	}
-	*o = OS(value)
-	return nil
-}
-
-func (o *OS) UnmarshalJSON(data []byte) error {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
-	}
-	return o.Set(value)
-}
-
 type ResourceVector struct {
 	WorkloadKind         string   `json:"workloadKind"`
 	CPUCores             float64  `json:"cpuCores"`
@@ -52,7 +30,7 @@ type ResourceVector struct {
 	NeedsSimulator       bool     `json:"needsSimulator,omitempty"`
 	RequiredCapabilities []string `json:"requiredCapabilities,omitempty"`
 	RequiredVolume       string   `json:"requiredVolume,omitempty"`
-	OS                   OS       `json:"os,omitempty"`
+	OS                   string   `json:"os,omitempty"`
 	AllowLaptop          bool     `json:"allowLaptop,omitempty"`
 	Overflow             string   `json:"overflow,omitempty"`
 	RetainedHost         string   `json:"retainedHost,omitempty"`
@@ -275,7 +253,7 @@ func impossibleReason(req ResourceVector, h Host) string {
 		}
 	}
 	switch {
-	case req.OS != "" && req.OS != "any" && req.OS != OS(cfg.OS):
+	case req.OS != "" && req.OS != "any" && req.OS != cfg.OS:
 		return fmt.Sprintf("os is %q, request requires %q", cfg.OS, req.OS)
 	case req.SimUser != "" && (cfg.OS != "darwin" || cfg.SimUser != req.SimUser):
 		return fmt.Sprintf("simUser is %q, request requires %q", cfg.SimUser, req.SimUser)
@@ -477,7 +455,7 @@ func headroom(h Host) float64 {
 	))
 }
 
-func benchmark(cfg registry.HostConfig, os OS) float64 {
+func benchmark(cfg registry.HostConfig, os string) float64 {
 	single, multi := float64(cfg.SingleCore), float64(cfg.MultiCore)
 	if os == "darwin" {
 		return math.Pow(single, 0.65) * math.Pow(multi, 0.35)
