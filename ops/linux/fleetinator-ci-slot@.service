@@ -1,0 +1,19 @@
+[Unit]
+Description=Ephemeral CI runner in slot %i
+After=docker.service
+
+[Service]
+Type=exec
+User=runner-%i
+Group=runner-%i
+SupplementaryGroups=docker
+Slice=ci-runners.slice
+WorkingDirectory=/var/lib/fleetinator/ci-slots/%i/runner
+Environment=HOME=/var/lib/fleetinator/ci-slots/%i/home
+EnvironmentFile=/run/fleetinator-ci/slot-%i.env
+LoadCredential=jitconfig:/run/fleetinator-ci/slot-%i.jit
+ExecStartPre=/usr/local/libexec/fleetinator-ci-clean.sh prepare
+ExecStart=/usr/local/libexec/fleetinator-ci-launch.sh
+ExecStopPost=/usr/local/libexec/fleetinator-ci-clean.sh
+Restart=no
+KillMode=control-group

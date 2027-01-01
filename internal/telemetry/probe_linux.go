@@ -7,11 +7,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
@@ -36,6 +40,45 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		rep.MemAvailRatio = &ratio
 	}
 	rep.Pressure = readLinuxPressure("/proc/pressure")
+	if c.SuperviseCI {
+		home, _ := os.UserHomeDir()
+		var a, b unix.Stat_t
+		if unix.Stat(home, &a) != nil || unix.Stat(CISlotsDir, &b) != nil || a.Dev != b.Dev {
+			volumes := collectDisks([]string{CISlotsDir})
+			if len(volumes) == 0 {
+				rep.Disks = nil
+			} else {
+				rep.Disks = append(rep.Disks, volumes...)
+			}
+		}
+		if err := dockerPing(ctx); err != nil {
+			rep.DockerError = err.Error()
+		}
+	}
+}
+
+const CISlotsDir = "/var/lib/fleetinator/ci-slots"
+
+func dockerPing(ctx context.Context) error {
+	client := http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/docker.sock")
+		},
+	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/_ping", nil)
+	if err != nil {
+		return err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("docker ping returned %d", res.StatusCode)
+	}
+	return nil
 }
 
 const systemdOOMDDefaultPressureLimit = 60

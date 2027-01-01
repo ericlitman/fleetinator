@@ -8,7 +8,24 @@ type DiskVolume struct {
 	TotalGB float64 `json:"totalGb"`
 }
 
+type WorkerIdentity struct {
+	WorkerID  string `json:"workerId"`
+	LeaseID   string `json:"leaseId"`
+	Host      string `json:"host"`
+	BootID    string `json:"bootId"`
+	SlotIndex int    `json:"slotIndex"`
+}
+
+type WorkerReport struct {
+	WorkerIdentity
+	InvocationID string `json:"invocationId,omitempty"`
+	State        string `json:"state"`
+}
+
 type HostReport struct {
+	CISupervised     bool              `json:"ciSupervised,omitempty"`
+	Workers          []WorkerReport    `json:"workers,omitempty"`
+	DockerError      string            `json:"dockerError,omitempty"`
 	Host             string            `json:"host"`
 	OS               string            `json:"os"`
 	Arch             string            `json:"arch"`
