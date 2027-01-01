@@ -47,29 +47,25 @@ func (d demand) idle() bool {
 	return !d.unopened && d.assigned == 0 && d.live == 0 && d.pending == 0
 }
 
-func (m *Manager) soleHosts(hosts []scorer.Host, sets []demand, target []int, current int) map[string]int {
-	sole := make(map[string]int)
+func (m *Manager) unplaced(sets []demand, target []int, current int) (priority, extra []allocator.Request) {
 	for i, s := range m.sets {
-		if i == current || sets[i].unopened || target[i] > 0 {
+		d := sets[i]
+		if i == current || d.unopened {
 			continue
 		}
-		d := scorer.Pick(s.cfg.request(s.id).Resources, hosts)
-		if d.Outcome == scorer.OutcomePlaced && !slices.ContainsFunc(d.Candidates[1:], func(c scorer.Candidate) bool { return c.Status == scorer.StatusEligible }) {
-			sole[d.Host]++
+		need := !d.unknown && d.assigned-d.live-d.exited-d.pending > target[i]
+		switch {
+		case need || d.idle() && target[i] == 0:
+			priority = append(priority, allocator.Request{Resources: s.cfg.request(s.id).Resources})
+		case target[i] == 0:
+			extra = append(extra, allocator.Request{Resources: s.cfg.request(s.id).Resources})
 		}
 	}
-	return sole
+	return priority, extra
 }
 
 func slotTaken(h *scorer.Host, kind string, index int) bool {
 	return index > 0 && slices.ContainsFunc(h.Allocations, func(a scorer.Allocation) bool { return a.SlotKind == kind && a.SlotIndex == index })
-}
-
-func allocate(h *scorer.Host, req scorer.ResourceVector, index int, now time.Time) {
-	h.Allocations = append(h.Allocations, scorer.Allocation{
-		SlotKind: req.SlotKind, SlotIndex: index, CPUCores: req.CPUCores, MemGB: req.MemGB,
-		NeedsSimulator: req.NeedsSimulator, GrantedAt: now, PendingSample: true,
-	})
 }
 
 func reusableOffer(rows []store.CIRunner, offers map[string]store.CIRunner, h *scorer.Host, kind string) (store.CIRunner, bool) {
@@ -105,31 +101,40 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 	}
 	target := make([]int, len(sets))
 	next := m.cursor
-	var probeFleet []scorer.Host
+	var ci, waitingOrdinary []allocator.Request
+	for _, r := range pending {
+		if _, ok := queued[r.ID]; ok {
+			ci = append(ci, r)
+		} else {
+			waitingOrdinary = append(waitingOrdinary, r)
+		}
+	}
 	place := func(i int, assigned bool) bool {
 		s := m.sets[i]
 		req := s.cfg.request(s.id)
 		d := scorer.Pick(req.Resources, hosts)
 		if d.Outcome != scorer.OutcomePlaced {
-			if probeFleet == nil && assigned && d.Outcome == scorer.OutcomeQueued {
+			if assigned && d.Outcome == scorer.OutcomeQueued {
 				req.Decision = d
 				p.Offers = append(p.Offers, req)
 			}
 			return false
 		}
-		var sole map[string]int
+		var sole map[string][]int
 		if len(d.Candidates) > 1 && d.Candidates[1].Status == scorer.StatusEligible {
-			sole = m.soleHosts(hosts, sets, target, i)
+			priority, extra := m.unplaced(sets, target, i)
+			sole = allocator.SoleHosts(hosts, priority, waitingOrdinary, extra)
 		}
 		var lease string
 		for _, c := range d.Candidates {
 			if c.Status != scorer.StatusEligible {
 				break
 			}
-			if sole[c.Host] > sole[d.Host] {
+			order := slices.Compare(sole[c.Host], sole[d.Host])
+			if order > 0 {
 				continue
 			}
-			if sole[c.Host] < sole[d.Host] {
+			if order < 0 {
 				d.Host, d.SlotIndex, d.Score, lease = c.Host, c.SlotIndex, c.Score, ""
 			}
 			if lease == "" {
@@ -138,16 +143,10 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 				}
 			}
 		}
-		idx := byName[d.Host]
-		allocate(&hosts[idx], req.Resources, d.SlotIndex, now)
+		allocator.Allocate(&hosts[byName[d.Host]], req.Resources, d.SlotIndex, now)
 		target[i]++
 		if assigned {
 			next = (i + 1) % len(sets)
-			if probeFleet != nil {
-				return true
-			}
-		} else if probeFleet != nil {
-			allocate(&probeFleet[idx], req.Resources, d.SlotIndex, now)
 		}
 		if lease != "" {
 			delete(p.Withdraw, lease)
@@ -157,33 +156,21 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 		}
 		return true
 	}
-	assign := func(requests []allocator.Request) {
-		p.Queue, hosts = allocator.Plan(requests, hosts, now, m.agingRate)
-		for _, q := range p.Queue {
-			if i, ok := queued[q.Request.ID]; ok && q.Decision.Outcome == scorer.OutcomePlaced {
-				target[i]++
-				next = (i + 1) % len(sets)
-			}
-		}
-		for j := range sets {
-			i := (m.cursor + j) % len(sets)
-			d := sets[i]
-			if !d.unopened && !d.unknown {
-				for range d.assigned - d.live - d.exited - d.pending {
-					place(i, true)
-				}
-			}
+	p.Queue, hosts = allocator.Plan(ci, hosts, now, m.agingRate)
+	for _, q := range p.Queue {
+		if q.Decision.Outcome == scorer.OutcomePlaced {
+			i := queued[q.Request.ID]
+			target[i]++
+			next = (i + 1) % len(sets)
 		}
 	}
-	var ci, aheadOfAssignments, behindAssignments []allocator.Request
-	for _, r := range pending {
-		if _, ok := queued[r.ID]; ok {
-			ci = append(ci, r)
-		}
-		if allocator.EffectivePriority(r.BasePriority, now.Sub(r.CreatedAt), m.agingRate) <= store.CIPriority {
-			aheadOfAssignments = append(aheadOfAssignments, r)
-		} else {
-			behindAssignments = append(behindAssignments, r)
+	for j := range sets {
+		i := (m.cursor + j) % len(sets)
+		d := sets[i]
+		if !d.unopened && !d.unknown {
+			for range d.assigned - d.live - d.exited - d.pending {
+				place(i, true)
+			}
 		}
 	}
 	probes := func(idleOnly bool) {
@@ -213,25 +200,10 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			}
 		}
 	}
-	if len(ci) < len(aheadOfAssignments) && slices.ContainsFunc(sets, demand.idle) {
-		probeFleet = hosts
-		assign(ci)
-		probes(true)
-		hosts, probeFleet = probeFleet, nil
-		for i, d := range sets {
-			if !d.idle() {
-				target[i] = 0
-			}
-		}
-		next = m.cursor
-	}
-	assign(aheadOfAssignments)
-	if len(behindAssignments) > 0 {
-		probes(true)
-		var queue []allocator.Placement
-		queue, hosts = allocator.Plan(behindAssignments, hosts, now, m.agingRate)
-		p.Queue = append(p.Queue, queue...)
-	}
+	probes(true)
+	queue, hosts := allocator.Plan(waitingOrdinary, hosts, now, m.agingRate)
+	p.Queue = append(p.Queue, queue...)
+	waitingOrdinary = nil
 	probes(false)
 	for more := true; more; {
 		more = false

@@ -31,6 +31,37 @@ func EffectivePriority(basePriority int, waited time.Duration, agingRate float64
 	return float64(basePriority) - agingRate*waited.Seconds()
 }
 
+// Allocate adds req to the allocations of h as a grant that the report of h does not show yet.
+func Allocate(h *scorer.Host, req scorer.ResourceVector, slotIndex int, now time.Time) {
+	h.Allocations = append(h.Allocations, scorer.Allocation{
+		SlotKind:       req.SlotKind,
+		SlotIndex:      slotIndex,
+		CPUCores:       req.CPUCores,
+		MemGB:          req.MemGB,
+		NeedsSimulator: req.NeedsSimulator,
+		GrantedAt:      now,
+		PendingSample:  true,
+	})
+}
+
+// SoleHosts counts, per host, the requests of each group that only that host can take. Compare two hosts with slices.Compare, which ranks earlier groups first.
+func SoleHosts(hosts []scorer.Host, groups ...[]Request) map[string][]int {
+	sole := make(map[string][]int)
+	for i, requests := range groups {
+		for _, r := range requests {
+			d := scorer.Pick(r.Resources, hosts)
+			if d.Outcome != scorer.OutcomePlaced || len(d.Candidates) > 1 && d.Candidates[1].Status == scorer.StatusEligible {
+				continue
+			}
+			if sole[d.Host] == nil {
+				sole[d.Host] = make([]int, len(groups))
+			}
+			sole[d.Host][i]++
+		}
+	}
+	return sole
+}
+
 // Plan runs one dispatch pass. It returns a decision for every pending request in effective-priority order, and the hosts with the grants and holds of the pass.
 // A request that waits for shared capacity holds the hosts whose allocations it waits for until the pass ends.
 func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float64) ([]Placement, []scorer.Host) {
@@ -58,16 +89,7 @@ func Plan(pending []Request, hosts []scorer.Host, now time.Time, agingRate float
 		plan[i].Decision = d
 		switch d.Outcome {
 		case scorer.OutcomePlaced:
-			h := byName[d.Host]
-			h.Allocations = append(h.Allocations, scorer.Allocation{
-				SlotKind:       req.Resources.SlotKind,
-				SlotIndex:      d.SlotIndex,
-				CPUCores:       req.Resources.CPUCores,
-				MemGB:          req.Resources.MemGB,
-				NeedsSimulator: req.Resources.NeedsSimulator,
-				GrantedAt:      now,
-				PendingSample:  true,
-			})
+			Allocate(byName[d.Host], req.Resources, d.SlotIndex, now)
 		case scorer.OutcomeQueued:
 			for _, c := range d.Candidates {
 				if h := byName[c.Host]; c.Status == scorer.StatusFull && len(h.Allocations) > 0 {

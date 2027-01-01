@@ -13,6 +13,14 @@ import (
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
 
+func budgetHost(name string, cores, slots int) scorer.Host {
+	return scorer.Host{
+		Config:    registry.HostConfig{Host: name, OS: "linux", AlwaysOn: true, Containers: true, Weight: 1, TotalCPUCores: cores, TotalMemGB: 10, CapacityUnits: slots, HeavyRunSlots: 1, CISlots: map[string]int{"ci-linux": slots}},
+		Freshness: telemetry.FreshnessFresh,
+		Report:    &telemetry.HostReport{BootID: "boot", CISupervised: true, CPUUsedPercent: new(0.0), MemAvailRatio: new(1.0), MemAvailGB: new(8.0), Disks: []telemetry.DiskVolume{{FreeGB: 100}}},
+	}
+}
+
 func TestBudgetCapacities(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -40,6 +48,7 @@ func TestBudgetCapacities(t *testing.T) {
 		{"each idle set gets one before ordinary queue", []demand{{offered: 2, hint: true}, {}}, 2, 0, []int{1, 1}, nil, 1, nil},
 		{"ordinary queue takes busy probe before idle probe", []demand{{assigned: 1, live: 1, offered: 1, hint: true}, {}}, 3, 0, []int{0, 1}, nil, 1, nil},
 		{"queued CI before idle probe and lower priority work", []demand{{assigned: 1, pending: 1}, {offered: 1}}, 2, 0, []int{1, 1}, nil, 5, nil},
+		{"queued CI and idle probe before higher priority work", []demand{{assigned: 1, pending: 1}, {}}, 2, 0, []int{1, 1}, nil, 1, nil},
 		{"assignment before lower priority work", []demand{{assigned: 1, offered: 1}}, 1, 0, []int{1}, nil, 5, nil},
 		{"hostless pending leaves probe", []demand{{assigned: 1, pending: 1}, {}}, 1, 0, []int{0, 1}, []int{0}, 0, nil},
 		{"assignment turns cursor before probes", []demand{{assigned: 1}, {}}, 2, 0, []int{1, 1}, nil, 0, nil},
@@ -48,11 +57,7 @@ func TestBudgetCapacities(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
 			m := Manager{cursor: tc.cursor, agingRate: 1.0 / 60}
-			h := scorer.Host{
-				Config:    registry.HostConfig{Host: "host", OS: "linux", AlwaysOn: true, Containers: true, Weight: 1, TotalCPUCores: 8, TotalMemGB: 10, CapacityUnits: tc.slots, HeavyRunSlots: 1, CISlots: map[string]int{"ci-linux": tc.slots}},
-				Freshness: telemetry.FreshnessFresh,
-				Report:    &telemetry.HostReport{BootID: "boot", CISupervised: true, CPUUsedPercent: new(0.0), MemAvailRatio: new(1.0), MemAvailGB: new(8.0), Disks: []telemetry.DiskVolume{{FreeGB: 100}}},
-			}
+			h := budgetHost("host", 8, tc.slots)
 			rows := make([][]store.CIRunner, len(tc.sets))
 			var pending []allocator.Request
 			if tc.priority != 0 {
@@ -90,6 +95,52 @@ func TestBudgetCapacities(t *testing.T) {
 				if !slices.Equal(order, tc.order) {
 					t.Fatalf("placed %v, want %v", order, tc.order)
 				}
+			}
+		})
+	}
+}
+
+func TestBudgetHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		hosts        []scorer.Host
+		sets         []demand
+		memGB        []float64
+		ordinary     scorer.ResourceVector
+		want         []string
+		wantOrdinary string
+	}{
+		{"assignment and idle probe before higher priority work", []scorer.Host{budgetHost("a", 8, 4)}, []demand{{assigned: 1}, {}}, []float64{2, 3}, scorer.ResourceVector{MemGB: 6}, []string{"a", "a"}, ""},
+		{"idle probe leaves the only host of ordinary work", []scorer.Host{budgetHost("a", 8, 4), budgetHost("b", 4, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8}, []string{"b"}, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			m := Manager{agingRate: 1.0 / 60}
+			rows := make([][]store.CIRunner, len(tc.sets))
+			for i, d := range tc.sets {
+				m.sets = append(m.sets, &scaleSet{id: i + 1, cfg: setConfig{CPUCores: 1, MemGB: tc.memGB[i]}})
+				for range d.offered {
+					h := &tc.hosts[0]
+					slot := len(h.Allocations) + 1
+					lease := strconv.Itoa(slot)
+					h.Allocations = append(h.Allocations, scorer.Allocation{SlotKind: "ci-linux", SlotIndex: slot, LeaseID: lease})
+					rows[i] = append(rows[i], store.CIRunner{WorkerIdentity: telemetry.WorkerIdentity{Host: h.Config.Host, BootID: "boot", SlotIndex: slot, LeaseID: lease}, State: "offered", WorkerState: store.WorkerStarting, ScaleSetID: i + 1})
+				}
+			}
+			p, _ := m.budget(tc.hosts, rows, tc.sets, []allocator.Request{{ID: "ordinary", BasePriority: 1, CreatedAt: now, Resources: tc.ordinary}}, now)
+			got := make([]string, len(tc.sets))
+			for i, rs := range rows {
+				for _, r := range rs {
+					if _, withdrawn := p.Withdraw[r.LeaseID]; !withdrawn {
+						got[i] += r.Host
+					}
+				}
+			}
+			for _, r := range p.Offers {
+				got[r.ScaleSetID-1] += r.Decision.Host
+			}
+			if !slices.Equal(got, tc.want) || p.Queue[0].Decision.Host != tc.wantOrdinary {
+				t.Fatalf("got CI on %q and ordinary on %q, want %q and %q", got, p.Queue[0].Decision.Host, tc.want, tc.wantOrdinary)
 			}
 		})
 	}

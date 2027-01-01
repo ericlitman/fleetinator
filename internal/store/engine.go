@@ -266,6 +266,7 @@ func (s *Store) Dispatch(ctx context.Context, now func() time.Time, fleet Fleet,
 type pendingReservation struct {
 	allocator.Request
 	lifecycle Lifecycle
+	ci        bool
 }
 
 func scanPending(rows *sql.Rows) (pendingReservation, error) {
@@ -273,7 +274,7 @@ func scanPending(rows *sql.Rows) (pendingReservation, error) {
 		p         pendingReservation
 		canonical string
 		createdAt int64
-		req       ReservationRequest
+		req       ciReservation
 	)
 	if err := rows.Scan(&p.ID, &canonical, &createdAt); err != nil {
 		return p, err
@@ -282,6 +283,7 @@ func scanPending(rows *sql.Rows) (pendingReservation, error) {
 		return p, fmt.Errorf("decode reservation %s: %w", p.ID, err)
 	}
 	p.lifecycle = req.Lifecycle
+	p.ci = req.ScaleSetID > 0
 	p.BasePriority = req.BasePriority
 	p.CreatedAt = fromNanos(createdAt)
 	p.WorktreePath = req.WorktreePath
@@ -289,22 +291,65 @@ func scanPending(rows *sql.Rows) (pendingReservation, error) {
 	return p, nil
 }
 
-func readPending(ctx context.Context, q querier) ([]allocator.Request, map[string]Lifecycle, error) {
+func readPending(ctx context.Context, q querier) ([]allocator.Request, map[string]pendingReservation, error) {
 	pending, err := queryAll(ctx, q, scanPending, `SELECT id, request_hash, created_at FROM reservations WHERE state = 'pending'`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read pending reservations: %w", err)
 	}
 	requests := make([]allocator.Request, len(pending))
-	lifecycles := make(map[string]Lifecycle, len(pending))
+	byID := make(map[string]pendingReservation, len(pending))
 	for i, p := range pending {
 		requests[i] = p.Request
-		lifecycles[p.ID] = p.lifecycle
+		byID[p.ID] = p
 	}
-	return requests, lifecycles, nil
+	return requests, byID, nil
+}
+
+func (s *Store) planPending(requests []allocator.Request, pending map[string]pendingReservation, hosts []scorer.Host, now time.Time, agingRate float64, preview ...allocator.Request) ([]allocator.Placement, []scorer.Host) {
+	var ci, ordinary []allocator.Request
+	for _, r := range requests {
+		if pending[r.ID].ci {
+			ci = append(ci, r)
+		} else {
+			ordinary = append(ordinary, r)
+		}
+	}
+	probes := s.unfilledProbes.Load()
+	var missing []allocator.Request
+	if probes != nil {
+		missing = *probes
+	}
+	if len(ci) == 0 && len(missing) == 0 {
+		return allocator.Plan(ordinary, hosts, now, agingRate)
+	}
+	waiting := slices.Concat(ordinary, preview)
+	plan, hosts := allocator.Plan(ci, hosts, now, agingRate)
+	for i, probe := range missing {
+		d := scorer.Pick(probe.Resources, hosts)
+		if d.Outcome != scorer.OutcomePlaced {
+			continue
+		}
+		best := d.Candidates[0]
+		if len(d.Candidates) > 1 && d.Candidates[1].Status == scorer.StatusEligible {
+			sole := allocator.SoleHosts(hosts, missing[i+1:], waiting)
+			for _, c := range d.Candidates[1:] {
+				if c.Status != scorer.StatusEligible {
+					break
+				}
+				if slices.Compare(sole[c.Host], sole[best.Host]) < 0 {
+					best = c
+				}
+			}
+		}
+		h := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == best.Host })
+		allocator.Allocate(&hosts[h], probe.Resources, best.SlotIndex, now)
+	}
+	queue, hosts := allocator.Plan(ordinary, hosts, now, agingRate)
+	return append(plan, queue...), hosts
 }
 
 func (s *Store) dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, fleet Fleet, agingRate float64) error {
-	pending, lifecycles, err := readPending(ctx, tx)
+	requests, pending, err := readPending(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -322,15 +367,9 @@ func (s *Store) dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, 
 		}
 	}
 	grantedAt := now()
-	if probes := s.unfilledProbes.Load(); probes != nil && len(*probes) > 0 {
-		_, hosts = allocator.Plan(*probes, hosts, grantedAt, agingRate)
-		for i := range hosts {
-			hosts[i].Held = false
-		}
-	}
-	plan, _ := allocator.Plan(pending, hosts, grantedAt, agingRate)
+	plan, _ := s.planPending(requests, pending, hosts, grantedAt, agingRate)
 	for _, p := range plan {
-		if err := persist(ctx, tx, p, lifecycles[p.Request.ID], bootIDs[p.Decision.Host], grantedAt); err != nil {
+		if err := persist(ctx, tx, p, pending[p.Request.ID].lifecycle, bootIDs[p.Decision.Host], grantedAt); err != nil {
 			return fmt.Errorf("persist decision for %s: %w", p.Request.ID, err)
 		}
 	}
@@ -491,7 +530,7 @@ func (s *Store) Occupancy(ctx context.Context) (map[string]HostOccupancy, error)
 // Preview scores the request against the live fleet, after every pending reservation, without recording anything.
 func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now func() time.Time, fleet Fleet, agingRate float64) (d scorer.Decision, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		pending, _, err := readPending(ctx, tx)
+		requests, pending, err := readPending(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -499,7 +538,7 @@ func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now func
 		if err != nil {
 			return err
 		}
-		_, hosts = allocator.Plan(pending, hosts, now(), agingRate)
+		_, hosts = s.planPending(requests, pending, hosts, now(), agingRate, allocator.Request{Resources: req})
 		d = scorer.Pick(req, hosts)
 		return nil
 	})

@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-const CIPriority = 3
+const ciPriority = 3
 
 type CIRunner struct {
 	telemetry.WorkerIdentity
@@ -58,8 +58,9 @@ type CIPlan struct {
 // OfferCI applies the queue and scale set decisions against the same fleet snapshot.
 func (s *Store) OfferCI(ctx context.Context, now time.Time, fleet Fleet, plan func([]CIRunner, []scorer.Host, []allocator.Request) CIPlan) ([]CIRunner, error) {
 	var current []CIRunner
+	var probes []allocator.Request
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		pending, lifecycles, err := readPending(ctx, tx)
+		requests, pending, err := readPending(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -71,9 +72,8 @@ func (s *Store) OfferCI(ctx context.Context, now time.Time, fleet Fleet, plan fu
 		if err != nil {
 			return err
 		}
-		p := plan(rows, hosts, pending)
-		probes := p.UnfilledProbes
-		s.unfilledProbes.Store(&probes)
+		p := plan(rows, hosts, requests)
+		probes = p.UnfilledProbes
 		if len(p.Withdraw)+len(p.Queue)+len(p.Offers) == 0 {
 			current = rows
 			return nil
@@ -90,14 +90,14 @@ func (s *Store) OfferCI(ctx context.Context, now time.Time, fleet Fleet, plan fu
 			}
 		}
 		for _, q := range p.Queue {
-			if err := persist(ctx, tx, q, lifecycles[q.Request.ID], boots[q.Decision.Host], now); err != nil {
+			if err := persist(ctx, tx, q, pending[q.Request.ID].lifecycle, boots[q.Decision.Host], now); err != nil {
 				return err
 			}
 		}
 		for _, offer := range p.Offers {
 			req, err := (ReservationRequest{
 				IdempotencyKey: fmt.Sprintf("ci:%d:%s", offer.ScaleSetID, uuid.NewString()),
-				BasePriority:   CIPriority, ResourceVector: offer.Resources,
+				BasePriority:   ciPriority, ResourceVector: offer.Resources,
 			}).Normalize()
 			if err != nil {
 				return err
@@ -118,6 +118,9 @@ func (s *Store) OfferCI(ctx context.Context, now time.Time, fleet Fleet, plan fu
 		current, err = ciRunners(ctx, tx)
 		return err
 	})
+	if err == nil {
+		s.unfilledProbes.Store(&probes)
+	}
 	return current, err
 }
 

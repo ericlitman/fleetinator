@@ -334,7 +334,7 @@ func (m *Manager) offer(ctx context.Context, now time.Time) error {
 			if slotTaken(h, req.SlotKind, d.SlotIndex) || scorer.Pick(req, hosts[i:i+1]).Outcome != scorer.OutcomePlaced {
 				return true
 			}
-			allocate(h, req, d.SlotIndex, now)
+			allocator.Allocate(h, req, d.SlotIndex, now)
 			return false
 		}
 		p.Queue = slices.DeleteFunc(p.Queue, func(q allocator.Placement) bool { return blocked(q.Request.Resources, q.Decision) })
