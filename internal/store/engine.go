@@ -232,7 +232,7 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() 
 		if err := insertReservation(ctx, tx, id, req, canonical, createdAt); err != nil {
 			return err
 		}
-		if err := dispatch(ctx, tx, now, fleet, agingRate); err != nil {
+		if err := s.dispatch(ctx, tx, now, fleet, agingRate); err != nil {
 			return err
 		}
 		res, err = loadReservation(ctx, tx, id)
@@ -259,7 +259,7 @@ func insertReservation(ctx context.Context, tx *sql.Tx, id string, req Reservati
 // Dispatch runs one placement pass over every pending reservation.
 func (s *Store) Dispatch(ctx context.Context, now func() time.Time, fleet Fleet, agingRate float64) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		return dispatch(ctx, tx, now, fleet, agingRate)
+		return s.dispatch(ctx, tx, now, fleet, agingRate)
 	})
 }
 
@@ -303,7 +303,7 @@ func readPending(ctx context.Context, q querier) ([]allocator.Request, map[strin
 	return requests, lifecycles, nil
 }
 
-func dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, fleet Fleet, agingRate float64) error {
+func (s *Store) dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, fleet Fleet, agingRate float64) error {
 	pending, lifecycles, err := readPending(ctx, tx)
 	if err != nil {
 		return err
@@ -322,6 +322,12 @@ func dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, fleet Fleet
 		}
 	}
 	grantedAt := now()
+	if probes := s.unfilledProbes.Load(); probes != nil && len(*probes) > 0 {
+		_, hosts = allocator.Plan(*probes, hosts, grantedAt, agingRate)
+		for i := range hosts {
+			hosts[i].Held = false
+		}
+	}
 	plan, _ := allocator.Plan(pending, hosts, grantedAt, agingRate)
 	for _, p := range plan {
 		if err := persist(ctx, tx, p, lifecycles[p.Request.ID], bootIDs[p.Decision.Host], grantedAt); err != nil {

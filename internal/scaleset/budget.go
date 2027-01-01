@@ -43,6 +43,10 @@ func PlanReconcile(d demand) plan {
 	return p
 }
 
+func (d demand) idle() bool {
+	return !d.unopened && d.assigned == 0 && d.live == 0 && d.pending == 0
+}
+
 func (m *Manager) soleHosts(hosts []scorer.Host, sets []demand, target []int, current int) map[string]int {
 	sole := make(map[string]int)
 	for i, s := range m.sets {
@@ -94,28 +98,20 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 		}
 	}
 	hosts = slices.Clone(hosts)
+	byName := make(map[string]int, len(hosts))
 	for i, h := range hosts {
+		byName[h.Config.Host] = i
 		hosts[i].Allocations = slices.DeleteFunc(slices.Clone(h.Allocations), func(a scorer.Allocation) bool { _, ok := p.Withdraw[a.LeaseID]; return ok })
 	}
-	p.Queue, hosts = allocator.Plan(pending, hosts, now, m.agingRate)
 	target := make([]int, len(sets))
 	next := m.cursor
-	for _, q := range p.Queue {
-		if i, ok := queued[q.Request.ID]; ok && q.Decision.Outcome == scorer.OutcomePlaced {
-			target[i]++
-			next = (i + 1) % len(sets)
-		}
-	}
-	byName := make(map[string]*scorer.Host, len(hosts))
-	for i := range hosts {
-		byName[hosts[i].Config.Host] = &hosts[i]
-	}
+	var probeFleet []scorer.Host
 	place := func(i int, assigned bool) bool {
 		s := m.sets[i]
 		req := s.cfg.request(s.id)
 		d := scorer.Pick(req.Resources, hosts)
 		if d.Outcome != scorer.OutcomePlaced {
-			if assigned && d.Outcome == scorer.OutcomeQueued {
+			if probeFleet == nil && assigned && d.Outcome == scorer.OutcomeQueued {
 				req.Decision = d
 				p.Offers = append(p.Offers, req)
 			}
@@ -137,10 +133,21 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 				d.Host, d.SlotIndex, d.Score, lease = c.Host, c.SlotIndex, c.Score, ""
 			}
 			if lease == "" {
-				if r, ok := reusableOffer(rows[i], p.Withdraw, byName[c.Host], req.Resources.SlotKind); ok {
+				if r, ok := reusableOffer(rows[i], p.Withdraw, &hosts[byName[c.Host]], req.Resources.SlotKind); ok {
 					d.Host, d.SlotIndex, lease = r.Host, r.SlotIndex, r.LeaseID
 				}
 			}
+		}
+		idx := byName[d.Host]
+		allocate(&hosts[idx], req.Resources, d.SlotIndex, now)
+		target[i]++
+		if assigned {
+			next = (i + 1) % len(sets)
+			if probeFleet != nil {
+				return true
+			}
+		} else if probeFleet != nil {
+			allocate(&probeFleet[idx], req.Resources, d.SlotIndex, now)
 		}
 		if lease != "" {
 			delete(p.Withdraw, lease)
@@ -148,46 +155,90 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			req.Decision = d
 			p.Offers = append(p.Offers, req)
 		}
-		allocate(byName[d.Host], req.Resources, d.SlotIndex, now)
-		target[i]++
-		if assigned {
-			next = (i + 1) % len(sets)
-		}
 		return true
 	}
-	for j := range sets {
-		i := (m.cursor + j) % len(sets)
-		d := sets[i]
-		if !d.unknown {
-			for range max(0, d.assigned-d.live-d.exited-d.pending) {
-				place(i, true)
+	assign := func(requests []allocator.Request) {
+		p.Queue, hosts = allocator.Plan(requests, hosts, now, m.agingRate)
+		for _, q := range p.Queue {
+			if i, ok := queued[q.Request.ID]; ok && q.Decision.Outcome == scorer.OutcomePlaced {
+				target[i]++
+				next = (i + 1) % len(sets)
 			}
 		}
-	}
-	for _, hint := range []bool{true, false} {
 		for j := range sets {
-			i := (next + j) % len(sets)
+			i := (m.cursor + j) % len(sets)
 			d := sets[i]
-			if d.unopened || d.hint != hint || PlanReconcile(d).reap > 0 {
-				continue
-			}
-			count := 1
-			if d.unknown {
-				count = max(1, d.offered)
-			}
-			for range count {
-				if !place(i, false) {
-					break
+			if !d.unopened && !d.unknown {
+				for range d.assigned - d.live - d.exited - d.pending {
+					place(i, true)
 				}
 			}
 		}
 	}
+	var ci, aheadOfAssignments, behindAssignments []allocator.Request
+	for _, r := range pending {
+		if _, ok := queued[r.ID]; ok {
+			ci = append(ci, r)
+		}
+		if allocator.EffectivePriority(r.BasePriority, now.Sub(r.CreatedAt), m.agingRate) <= store.CIPriority {
+			aheadOfAssignments = append(aheadOfAssignments, r)
+		} else {
+			behindAssignments = append(behindAssignments, r)
+		}
+	}
+	probes := func(idleOnly bool) {
+		for _, hint := range []bool{true, false} {
+			for j := range sets {
+				i := (next + j) % len(sets)
+				d := sets[i]
+				if d.unopened || d.hint != hint || PlanReconcile(d).reap > 0 || idleOnly && !d.idle() {
+					continue
+				}
+				count := 1
+				if d.unknown && !idleOnly {
+					count = max(1, d.offered)
+				}
+				if d.idle() {
+					count -= target[i]
+				}
+				for range count {
+					if !place(i, false) {
+						break
+					}
+				}
+				if !idleOnly && d.idle() && target[i] == 0 {
+					s := m.sets[i]
+					p.UnfilledProbes = append(p.UnfilledProbes, allocator.Request{Resources: s.cfg.request(s.id).Resources})
+				}
+			}
+		}
+	}
+	if len(ci) < len(aheadOfAssignments) && slices.ContainsFunc(sets, demand.idle) {
+		probeFleet = hosts
+		assign(ci)
+		probes(true)
+		hosts, probeFleet = probeFleet, nil
+		for i, d := range sets {
+			if !d.idle() {
+				target[i] = 0
+			}
+		}
+		next = m.cursor
+	}
+	assign(aheadOfAssignments)
+	if len(behindAssignments) > 0 {
+		probes(true)
+		var queue []allocator.Placement
+		queue, hosts = allocator.Plan(behindAssignments, hosts, now, m.agingRate)
+		p.Queue = append(p.Queue, queue...)
+	}
+	probes(false)
 	for more := true; more; {
 		more = false
 		for j := range sets {
 			i := (next + j) % len(sets)
 			d := sets[i]
-			if d.hint && !d.unknown && PlanReconcile(d).reap == 0 && place(i, false) {
+			if d.hint && !d.unopened && !d.unknown && PlanReconcile(d).reap == 0 && place(i, false) {
 				more = true
 			}
 		}

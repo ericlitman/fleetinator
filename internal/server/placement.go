@@ -49,11 +49,11 @@ func (s *Server) Reconcile(ctx context.Context) error {
 			return fmt.Errorf("mark silent work: %w", err)
 		}
 	}
-	err := s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
-	if err == nil && s.ci != nil {
+	if s.ci != nil {
 		s.ci.Wake()
+		return nil
 	}
-	return err
+	return s.store.Dispatch(ctx, s.cfg.Now, s.fleet, s.cfg.AgingRate)
 }
 
 func (s *Server) hostLastSeen(host string) (time.Time, bool) {

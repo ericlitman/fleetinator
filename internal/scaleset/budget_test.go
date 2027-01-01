@@ -20,28 +20,34 @@ func TestBudgetCapacities(t *testing.T) {
 		slots, cursor int
 		want          []int
 		unplaceable   []int
-		queued        bool
+		priority      int
 		order         []int
 	}{
-		{"unknown statistics keep offers", []demand{{offered: 2, live: 1, unknown: true}}, 4, 0, []int{2}, nil, false, nil},
-		{"withdraw before reap", []demand{{offered: 1, live: 1, hint: true}}, 2, 0, []int{0}, nil, false, nil},
-		{"no slots", []demand{{}, {}}, 0, 0, []int{0, 0}, nil, false, nil},
-		{"one probe each", []demand{{}, {}}, 6, 0, []int{1, 1}, nil, false, nil},
-		{"rotate scarce slot", []demand{{offered: 1}, {}}, 1, 1, []int{0, 1}, nil, false, nil},
-		{"hint precedes probe", []demand{{}, {hint: true}}, 1, 0, []int{0, 1}, nil, false, nil},
-		{"hint keeps other probe", []demand{{hint: true}, {}}, 4, 1, []int{3, 1}, nil, false, nil},
-		{"occupied slot", []demand{{live: 1, assigned: 1}, {hint: true}}, 2, 0, []int{0, 1}, nil, false, nil},
-		{"unfilled assignments before hints", []demand{{assigned: 2}, {hint: true}}, 2, 1, []int{2, 0}, nil, false, nil},
-		{"unplaceable probe yields the slot", []demand{{}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
-		{"unplaceable hint yields the slot", []demand{{hint: true}, {}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
-		{"unplaceable assignment leaves the slot", []demand{{assigned: 1}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
-		{"ordinary queue displaces probe", []demand{{offered: 1}}, 1, 0, []int{0}, nil, true, nil},
-		{"hostless pending leaves probe", []demand{{assigned: 1, pending: 1}, {}}, 1, 0, []int{0, 1}, []int{0}, false, nil},
-		{"assignment turns cursor before probes", []demand{{assigned: 1}, {}}, 2, 0, []int{1, 1}, nil, false, nil},
-		{"hint determines placement order", []demand{{}, {hint: true}}, 2, 0, []int{1, 1}, nil, false, []int{1, 0}},
+		{"unknown statistics keep offers", []demand{{offered: 2, live: 1, unknown: true}}, 4, 0, []int{2}, nil, 0, nil},
+		{"withdraw before reap", []demand{{offered: 1, live: 1, hint: true}}, 2, 0, []int{0}, nil, 0, nil},
+		{"no slots", []demand{{}, {}}, 0, 0, []int{0, 0}, nil, 0, nil},
+		{"one probe each", []demand{{}, {}}, 6, 0, []int{1, 1}, nil, 0, nil},
+		{"rotate scarce slot", []demand{{offered: 1}, {}}, 1, 1, []int{0, 1}, nil, 0, nil},
+		{"hint precedes probe", []demand{{}, {hint: true}}, 1, 0, []int{0, 1}, nil, 0, nil},
+		{"hint keeps other probe", []demand{{hint: true}, {}}, 4, 1, []int{3, 1}, nil, 0, nil},
+		{"occupied slot", []demand{{live: 1, assigned: 1}, {hint: true}}, 2, 0, []int{0, 1}, nil, 0, nil},
+		{"unfilled assignments before hints", []demand{{assigned: 2}, {hint: true}}, 2, 1, []int{2, 0}, nil, 0, nil},
+		{"unplaceable probe yields the slot", []demand{{}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, 0, nil},
+		{"unplaceable hint yields the slot", []demand{{hint: true}, {}}, 1, 0, []int{0, 1}, []int{0}, 0, nil},
+		{"unplaceable assignment leaves the slot", []demand{{assigned: 1}, {offered: 1}}, 1, 0, []int{0, 1}, []int{0}, 0, nil},
+		{"ordinary queue leaves probe", []demand{{offered: 1}}, 1, 0, []int{1}, nil, 1, nil},
+		{"new probe before ordinary queue", []demand{{}}, 1, 0, []int{1}, nil, 1, nil},
+		{"each idle set gets one before ordinary queue", []demand{{offered: 2, hint: true}, {}}, 2, 0, []int{1, 1}, nil, 1, nil},
+		{"ordinary queue takes busy probe before idle probe", []demand{{assigned: 1, live: 1, offered: 1, hint: true}, {}}, 3, 0, []int{0, 1}, nil, 1, nil},
+		{"queued CI before idle probe and lower priority work", []demand{{assigned: 1, pending: 1}, {offered: 1}}, 2, 0, []int{1, 1}, nil, 5, nil},
+		{"assignment before lower priority work", []demand{{assigned: 1, offered: 1}}, 1, 0, []int{1}, nil, 5, nil},
+		{"hostless pending leaves probe", []demand{{assigned: 1, pending: 1}, {}}, 1, 0, []int{0, 1}, []int{0}, 0, nil},
+		{"assignment turns cursor before probes", []demand{{assigned: 1}, {}}, 2, 0, []int{1, 1}, nil, 0, nil},
+		{"hint determines placement order", []demand{{}, {hint: true}}, 2, 0, []int{1, 1}, nil, 0, []int{1, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{cursor: tc.cursor}
+			now := time.Now()
+			m := Manager{cursor: tc.cursor, agingRate: 1.0 / 60}
 			h := scorer.Host{
 				Config:    registry.HostConfig{Host: "host", OS: "linux", AlwaysOn: true, Containers: true, Weight: 1, TotalCPUCores: 8, TotalMemGB: 10, CapacityUnits: tc.slots, HeavyRunSlots: 1, CISlots: map[string]int{"ci-linux": tc.slots}},
 				Freshness: telemetry.FreshnessFresh,
@@ -49,8 +55,8 @@ func TestBudgetCapacities(t *testing.T) {
 			}
 			rows := make([][]store.CIRunner, len(tc.sets))
 			var pending []allocator.Request
-			if tc.queued {
-				pending = append(pending, allocator.Request{Resources: scorer.ResourceVector{MemGB: 8}})
+			if tc.priority != 0 {
+				pending = append(pending, allocator.Request{ID: "ordinary", BasePriority: tc.priority, CreatedAt: now.Add(-time.Minute), Resources: scorer.ResourceVector{MemGB: 1}})
 			}
 			for i, d := range tc.sets {
 				cfg := setConfig{CPUCores: 1, MemGB: 1}
@@ -69,10 +75,10 @@ func TestBudgetCapacities(t *testing.T) {
 				for range d.pending {
 					id := strconv.Itoa(len(pending) + 1)
 					rows[i] = append(rows[i], store.CIRunner{State: "pending", ReservationID: id})
-					pending = append(pending, allocator.Request{ID: id, Resources: cfg.request(i + 1).Resources})
+					pending = append(pending, allocator.Request{ID: id, BasePriority: 3, CreatedAt: now, Resources: cfg.request(i + 1).Resources})
 				}
 			}
-			p, got := m.budget([]scorer.Host{h}, rows, tc.sets, pending, time.Now())
+			p, got := m.budget([]scorer.Host{h}, rows, tc.sets, pending, now)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
