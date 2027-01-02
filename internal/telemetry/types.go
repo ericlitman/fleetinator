@@ -28,6 +28,7 @@ type SandboxReport struct {
 }
 
 type HostReport struct {
+	T3               *T3Report         `json:"t3,omitempty"`
 	RunscReady       bool              `json:"runscReady"`
 	RunscError       string            `json:"runscError,omitempty"`
 	Sandboxes        []SandboxReport   `json:"sandboxes,omitempty"`
@@ -58,13 +59,16 @@ type HostReport struct {
 }
 
 type SlotHolder struct {
-	Slot      int    `json:"slot"`
-	PID       int    `json:"pid,omitempty"`
-	Label     string `json:"label,omitempty"`
-	LeaseID   string `json:"leaseId,omitempty"`
-	CWD       string `json:"cwd,omitempty"`
-	Legacy    bool   `json:"legacy,omitempty"`
-	Malformed bool   `json:"malformed,omitempty"`
+	ThreadID              string `json:"threadId,omitempty"`
+	WorkflowEnvironmentID string `json:"workflowEnvironmentId,omitempty"`
+	WorkflowRunID         string `json:"workflowRunId,omitempty"`
+	Slot                  int    `json:"slot"`
+	PID                   int    `json:"pid,omitempty"`
+	Label                 string `json:"label,omitempty"`
+	LeaseID               string `json:"leaseId,omitempty"`
+	CWD                   string `json:"cwd,omitempty"`
+	Legacy                bool   `json:"legacy,omitempty"`
+	Malformed             bool   `json:"malformed,omitempty"`
 }
 
 type PressureLevel string
@@ -90,10 +94,11 @@ type PressureSnapshot struct {
 }
 
 type SimlockStatus struct {
-	Running    int `json:"running"`
-	Reserved   int `json:"reserved"`
-	MaxRunning int `json:"maxRunning"`
-	MaxDevices int `json:"maxDevices"`
+	Requesters []string `json:"requesters,omitempty"`
+	Running    int      `json:"running"`
+	Reserved   int      `json:"reserved"`
+	MaxRunning int      `json:"maxRunning"`
+	MaxDevices int      `json:"maxDevices"`
 }
 
 type Freshness string
@@ -110,16 +115,33 @@ type CachedReport struct {
 	ReceivedAt time.Time  `json:"receivedAt"`
 }
 
+type ProviderModelOption struct {
+	ID     string `json:"id"`
+	Values []any  `json:"values"`
+}
+
+type ProviderModel struct {
+	ID      string                `json:"id"`
+	Options []ProviderModelOption `json:"options"`
+}
+
 type ShhwitchPoolAccount struct {
-	InstanceID string `json:"instanceId"`
-	Reason     string `json:"reason,omitempty"`
-	Metered    bool   `json:"metered,omitempty"`
+	Enabled      bool            `json:"enabled,omitempty"`
+	Installed    bool            `json:"installed,omitempty"`
+	Status       string          `json:"status,omitempty"`
+	Availability string          `json:"availability,omitempty"`
+	AuthStatus   string          `json:"authStatus,omitempty"`
+	Models       []ProviderModel `json:"models,omitempty"`
+	InstanceID   string          `json:"instanceId"`
+	Reason       string          `json:"reason,omitempty"`
+	Metered      bool            `json:"metered,omitempty"`
 }
 
 type ShhwitchHostHealth struct {
-	State       string                           `json:"state"`
-	LastFrameAt time.Time                        `json:"lastFrameAt,omitzero"`
-	Pools       map[string][]ShhwitchPoolAccount `json:"pools,omitempty"`
+	EnvironmentID string                           `json:"environmentId,omitempty"`
+	State         string                           `json:"state"`
+	LastFrameAt   time.Time                        `json:"lastFrameAt,omitzero"`
+	Pools         map[string][]ShhwitchPoolAccount `json:"pools,omitempty"`
 }
 
 type ShhwitchSnapshot struct {

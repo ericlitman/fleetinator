@@ -64,10 +64,13 @@ func parseSlotHolder(slot int, content []byte) SlotHolder {
 		return SlotHolder{Slot: slot, Label: text, Legacy: true}
 	}
 	var meta struct {
-		PID     int    `json:"pid"`
-		Label   string `json:"label"`
-		LeaseID string `json:"leaseId"`
-		CWD     string `json:"cwd"`
+		ThreadID              string `json:"threadId,omitempty"`
+		WorkflowEnvironmentID string `json:"workflowEnvironmentId,omitempty"`
+		WorkflowRunID         string `json:"workflowRunId,omitempty"`
+		PID                   int    `json:"pid"`
+		Label                 string `json:"label"`
+		LeaseID               string `json:"leaseId"`
+		CWD                   string `json:"cwd"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(content))
 	dec.DisallowUnknownFields()
@@ -77,7 +80,8 @@ func parseSlotHolder(slot int, content []byte) SlotHolder {
 	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return SlotHolder{Slot: slot, Malformed: true}
 	}
-	return SlotHolder{Slot: slot, PID: meta.PID, Label: meta.Label, LeaseID: meta.LeaseID, CWD: meta.CWD}
+	return SlotHolder{Slot: slot, PID: meta.PID, Label: meta.Label, LeaseID: meta.LeaseID, CWD: meta.CWD,
+		ThreadID: meta.ThreadID, WorkflowEnvironmentID: meta.WorkflowEnvironmentID, WorkflowRunID: meta.WorkflowRunID}
 }
 
 func readIfLocked(path string) (content []byte, held bool, err error) {

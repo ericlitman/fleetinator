@@ -14,6 +14,8 @@ import (
 	"sync"
 )
 
+const CISlotsDir = ciVolume + "/slots"
+
 var darwinPageSizeRe = regexp.MustCompile(`page size of (\d+) bytes`)
 
 func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {

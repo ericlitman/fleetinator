@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
@@ -34,6 +35,10 @@ type Config struct {
 }
 
 type Agent struct {
+	mu        sync.Mutex
+	t3        *telemetry.T3Report
+	holders   []telemetry.SlotHolder
+	checks    []telemetry.T3RunCheck
 	sandboxes func(*telemetry.HostReport)
 	workers   func(context.Context) []telemetry.WorkerReport
 	cfg       Config
@@ -100,13 +105,47 @@ func (a *Agent) postReport(ctx context.Context, rep telemetry.HostReport) error 
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("telemetry POST %s returned %d: %s", auth.RedactURL(a.endpoint), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	if resp.StatusCode == http.StatusAccepted {
+		var response struct {
+			RunChecks []telemetry.T3RunCheck `json:"runChecks"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&response); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("decode telemetry response: %w", err)
+		}
+		a.mu.Lock()
+		a.checks = response.RunChecks
+		a.mu.Unlock()
+	}
 	return nil
+}
+
+func (a *Agent) observeT3(ctx context.Context) {
+	ticker := time.NewTicker(ReportInterval)
+	defer ticker.Stop()
+	for {
+		a.mu.Lock()
+		holders, checks := a.holders, a.checks
+		a.mu.Unlock()
+		sample := telemetry.SampleT3(ctx, holders, checks)
+		a.mu.Lock()
+		a.t3 = sample
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 	collectCtx, cancel := context.WithTimeout(ctx, ReportInterval)
 	defer cancel()
 	rep := a.collector.Collect(collectCtx)
+	a.mu.Lock()
+	rep.AttachT3(a.t3)
+	a.holders = rep.HeavySlotHolders
+	a.mu.Unlock()
 	if a.workers != nil {
 		rep.CISupervised = true
 		rep.Workers = a.workers(ctx)
@@ -123,7 +162,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	host, _, err := net.SplitHostPort(a.cfg.Listen)
 	if err != nil || !auth.IsLoopbackHost(host) {
-		return errors.New("agent listen requires a loopback IP and port")
+		return errors.New("agent CI supervision on Linux or macOS requires a loopback IP and port")
 	}
 	handler, err := a.supervise(ctx)
 	if err != nil {
@@ -151,6 +190,7 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) report(ctx context.Context) error {
+	go a.observeT3(ctx)
 	for {
 		start := time.Now()
 		if _, err := a.SendOnce(ctx); err != nil && ctx.Err() == nil {

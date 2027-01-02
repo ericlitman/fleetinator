@@ -36,6 +36,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | --- | --- |
 | `POST /v1/reservations` | Places, queues, overflows or rejects a request |
 | `GET /v1/reservations/{id}` | Returns the current reservation |
+| `POST /v1/assignments/batch` | Places T3 deliveries in one dispatch pass and returns one outcome per delivery in request order |
 | `POST /v1/assignments/{id}/heartbeat` | Keeps a `heartbeat` assignment active |
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
 | `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup. HTTP `404` means that the server holds no such worker, so the host frees its own slot |
@@ -56,6 +57,8 @@ A reservation request looks like this:
 - `idempotencyKey` returns the stored reservation on every replay, including `failed` and `overflowed` ones. Reusing a key with a different request returns HTTP `409`. Use a new key to try a failed request again.
 - `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. Until then, `release` returns HTTP `409`. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
 - A host with `unknown` work keeps that capacity reserved and takes no new placements.
+
+A batch identifies each delivery by repository, lineage and generation. Replay a queued delivery with the same batch and delivery keys to retrieve its assignment. A retained delivery waits for load to fall on its pinned host. A missing checkout, provider or full-access link fails that delivery independently. Release the assignment when the delivery returns normally. After cancellation, the controller agent checks the delivery and its descendants before freeing capacity.
 
 ## Authentication and limits
 
@@ -146,45 +149,34 @@ install -m 600 /dev/null ~/Library/Logs/fleetinator-agent.log
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fleetinator-agent.plist
 ```
 
-## Run GitHub Actions jobs on Linux hosts
+## Run GitHub Actions jobs on Linux and macOS
 
-The server can run an organization's GitHub Actions jobs on Linux hosts through runner scale sets. Each job gets a new runner in a free slot.
+Each job gets a new runner in a free slot. Restrict the runner group to trusted repositories. Linux jobs have Docker access and macOS jobs run as the logged-in desktop user.
 
-A job can act as root on its host, because runner accounts belong to the `docker` group. Use a runner group that only trusted repositories can use.
+1. Install the slots on each host. Use the registry host name for `<host>`.
 
-1. On each x86_64 host with Docker installed, create the slots:
+   - On x86_64 Linux with Docker, run `sudo ops/linux/setup.sh "$USER" 2`, then `tailscale serve --bg --https=8326 http://127.0.0.1:8326`. Set `containers` to `true` and `ciSlots` to `{"ci-linux": 2}` in `hosts.json`.
+   - On Apple silicon, sign in to the desktop as `ericlitman` with Xcode, Tailscale and `~/.local/bin/simlock` installed. Run `ops/darwin/setup.sh <host> 3`. It creates an uncapped APFS volume if `/Volumes/CI` is missing, preserves existing quotas, installs one LaunchAgent per slot and configures Tailscale Serve. Set `ciSlots` to `{"ci-macos": 3}`. Keep the desktop session active.
 
-   ```sh
-   sudo ops/linux/setup.sh "$USER" 2
-   ```
-
-   Runner self-update is off. GitHub stops sending jobs to a runner 30 days after a newer release, so update the runner within that time:
-
-   1. Update `version` and `digest` in `setup.sh`.
-   2. Run `fleetinator drain <host>`.
-   3. Wait until no CI job runs on the host.
-   4. Run `setup.sh` again.
-   5. Run `fleetinator undrain <host>`.
-
-2. Add `--listen 127.0.0.1:8326` to the agent's command, put TLS in front of it and restart the agent:
-
-   ```sh
-   tailscale serve --bg --https=8326 http://127.0.0.1:8326
-   ```
-
-3. In `hosts.json`, set `agentUrl` to `https://<host>:8326`, `containers` to `true` and `ciSlots` to `{"ci-linux": 2}` for that host.
-
-4. Create a GitHub App with the organization permission "Self-hosted runners: Read and write", and install it. Describe the scale sets in a file:
+2. Set each host's `agentUrl` to `https://<tailscale-fqdn>:8326` in `hosts.json`, using the machine's full Tailscale DNS name, such as `mac-1.example.ts.net`. Add `--listen 127.0.0.1:8326` to the agent command and restart it. On macOS, add both arguments as separate strings in the agent plist, then reload it with `launchctl bootout gui/$(id -u)/fleetinator-agent` and the bootstrap command above.
+3. Install a GitHub App with the organization permission "Self-hosted runners: Read and write". Configure one scale set per pool. The `os` field accepts `linux` (default) or `darwin`. A macOS placement requires free simulator capacity and space on `/Volumes/CI`.
 
    ```json
    {"organization": "my-org", "clientId": "Iv1.abc", "installationId": 123, "scaleSets": [
-     {"name": "linux", "runnerGroup": "my-group", "labels": ["linux-ci"], "cpuCores": 4, "memGb": 5}
+     {"name": "linux", "runnerGroup": "my-group", "labels": ["linux-ci"], "cpuCores": 4, "memGb": 5},
+     {"name": "mobilyze-macos", "os": "darwin", "runnerGroup": "my-group", "labels": ["self-hosted", "mobilyze-macos"], "cpuCores": 4, "memGb": 8}
    ]}
    ```
 
-5. Start the server with `--scalesets <file>` and the App's private key in `FLEETINATOR_GH_APP_PRIVATE_KEY`.
+4. Start the server with `--scalesets <file>` and the App's private key in `FLEETINATOR_GH_APP_PRIVATE_KEY`.
 
-Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs. Each job has its own empty `/tmp`. Docker containers mount paths from the host's `/tmp` instead, so mount files from `$RUNNER_TEMP`.
+Select a pool with `runs-on` and its label. Use `CI_SLOT_NAME` for stable cache and simulator identities. macOS preserves each slot's `_work` between jobs. Linux keeps the slot's home directory and gives each job an empty `/tmp`. Pass `--cgroup-parent=ci-runners.slice` to containers and mount files from `$RUNNER_TEMP`, since Docker sees the host's `/tmp`.
+
+### Upgrades and recovery
+
+For a macOS binary upgrade, stage the executable on the same filesystem with `install -m 755 ./fleetinator ~/.local/bin/fleetinator.new`, then `mv ~/.local/bin/fleetinator.new ~/.local/bin/fleetinator`. Restart only the agent with `launchctl kickstart -k gui/$(id -u)/fleetinator-agent`. Each slot runs independently and holds its lock through cleanup. A restarted agent tracks existing jobs and discards starts that no slot has picked up. After reboot, log back in to restore the LaunchAgents.
+
+Runner self-update is off. Update the pinned version and digest in the platform setup script within 30 days of a newer release. Run `fleetinator drain <host>`, wait for jobs to finish, rerun setup and check `fleetinator status --json` before `fleetinator undrain <host>`. macOS setup skips locked slots. For a stuck slot, drain first and check `/Volumes/CI/slots/<k>/runner.log`, the desktop session and the CI mount. Restore the session or mount and restart the agent. Leave slot locks and boot records intact.
 
 After accounting for assigned and queued CI jobs, the server reserves one available slot for each idle scale set with an open session. Sets take turns when slots are scarce. A cloud-overflow or retained-host reservation can displace an idle offer once the lower advertised capacity takes effect. Ordinary reservations take priority over extra offers and offers for sets that already have work.
 

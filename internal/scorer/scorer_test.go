@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -50,6 +51,7 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 		"load above the lease is external":                  {10, []Allocation{leased}, nil, nil, 10, 0, 0},
 		"idle unleased holder reserves one slot share":      {0, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, perSlot, 0, 1},
 		"busy unleased holder is not added to its own load": {9, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, 9, 0, 1},
+		"holder of a zero-CPU lease keeps its slot share":   {0, []Allocation{{LeaseID: "batch"}}, []telemetry.SlotHolder{holder(1, "batch", "/x")}, nil, perSlot, 1, 0},
 		"duplicate holder counts once":                      {0, nil, []telemetry.SlotHolder{holder(2, "", "/x"), holder(2, "", "/x")}, []int{2}, perSlot, 0, 1},
 		"malformed holder is unleased":                      {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "lease-1", CWD: "/w/tree", Malformed: true}}, nil, 4 + perSlot, 0, 1},
 		"slot from an agent without holders is unleased":    {0, nil, nil, []int{1, 3}, 2 * perSlot, 0, 2},
@@ -150,6 +152,17 @@ func TestTierOrdering(t *testing.T) {
 
 func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	const slotCap = true
+	t3 := ResourceVector{T3: &T3Requirements{ControllerHost: "studio2", ControllerEnvironmentID: "ctrl", Repo: "org/repo",
+		Requirements: []ModelRequirement{{DriverKind: "codex", Model: "model"}}}}
+	macCI := ResourceVector{OS: "darwin", SlotKind: "ci-macos", RequiredCapabilities: []string{"fleetinator-ci"}, RequiredVolume: "/Volumes/CI", NeedsSimulator: true}
+	macSlot := func(requester string) func(*Host) {
+		return func(h *Host) {
+			h.Config.CISlots["ci-macos"] = 2
+			h.Report.CISupervised = true
+			h.Report.Simlock = &telemetry.SimlockStatus{Running: 1, MaxRunning: 2, Requesters: []string{requester}}
+			h.Allocations = []Allocation{{SlotKind: "ci-macos", SlotIndex: 1, NeedsSimulator: true}}
+		}
+	}
 	sim := func(running, reserved int) *telemetry.SimlockStatus {
 		return &telemetry.SimlockStatus{Running: running, Reserved: reserved, MaxRunning: 10}
 	}
@@ -164,31 +177,46 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		mutate  func(h *Host)
 		reason  string
 		slotCap bool
+		queue   bool
 	}{
-		"healthy":                        {},
-		"stale":                          {mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
+		"healthy":          {},
+		"missing T3":       {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3 = nil }, reason: "T3 telemetry is missing"},
+		"stale T3":         {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3.SampledAt = h.Now.Add(-time.Minute) }, reason: "T3 telemetry is stale"},
+		"stale controller": {queue: true, req: t3, mutate: func(h *Host) { h.ControllerFreshness = telemetry.FreshnessStale }, reason: "controller telemetry"},
+		"controller in grace": {queue: true, req: t3, mutate: func(h *Host) {
+			h.InStartupGrace, h.ControllerFreshness, h.ControllerT3 = true, telemetry.FreshnessMissing, nil
+		}, reason: "controller telemetry"},
+		"no T3 environment": {req: t3, mutate: func(h *Host) {
+			h.Config.EnvironmentID, h.Freshness = "", telemetry.FreshnessStale
+		}, reason: "no T3 environment"},
+		"missing shhwitch":               {queue: true, req: t3, reason: "shhwitch unavailable"},
+		"disconnected":                   {req: t3, mutate: func(h *Host) { h.Shhwitch = &telemetry.ShhwitchHostHealth{State: "disconnected"} }, reason: "shhwitch"},
+		"stale":                          {queue: true, mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
+		"silent":                         {mutate: func(h *Host) { h.Freshness = telemetry.FreshnessSilent }, reason: "telemetry is silent"},
 		"missing":                        {mutate: func(h *Host) { h.Freshness, h.Report = telemetry.FreshnessMissing, nil }, reason: "telemetry is missing"},
-		"drained":                        {mutate: func(h *Host) { h.Drained = true }, reason: "drained"},
-		"unknown work":                   {mutate: func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, reason: "unknown state"},
+		"drained":                        {queue: true, mutate: func(h *Host) { h.Drained = true }, reason: "drained"},
+		"unknown work":                   {queue: true, mutate: func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, reason: "unknown state"},
 		"cpu just below 95":              {mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(94.9) }},
-		"cpu at 95":                      {mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(95.0) }, reason: "cpu 95.0%"},
-		"projected cpu":                  {req: ResourceVector{CPUCores: 21}, mutate: func(h *Host) { h.Allocations = []Allocation{{CPUCores: 4}} }, reason: "cpu full"},
-		"memory ratio at floor":          {mutate: func(h *Host) { h.Report.MemAvailRatio = ptr(0.05) }, reason: "memory available ratio"},
-		"available memory":               {req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Report.MemAvailGB = ptr(8.0) }, reason: "memory full"},
-		"unreserved memory":              {req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Allocations = []Allocation{{MemGB: 56}} }, reason: "memory full"},
+		"cpu at 95":                      {queue: true, mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(95.0) }, reason: "cpu 95.0%"},
+		"projected cpu":                  {queue: true, req: ResourceVector{CPUCores: 21}, mutate: func(h *Host) { h.Allocations = []Allocation{{CPUCores: 4}} }, reason: "cpu full"},
+		"memory ratio at floor":          {queue: true, mutate: func(h *Host) { h.Report.MemAvailRatio = ptr(0.05) }, reason: "memory available ratio"},
+		"available memory":               {queue: true, req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Report.MemAvailGB = ptr(8.0) }, reason: "memory full"},
+		"unreserved memory":              {queue: true, req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Allocations = []Allocation{{MemGB: 56}} }, reason: "memory full"},
 		"disk at floor":                  {mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 40 }},
-		"any volume below floor":         {mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 39.9 }, reason: "/Volumes/CI has 39.9"},
+		"any volume below floor":         {queue: true, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 39.9 }, reason: "/Volumes/CI has 39.9"},
 		"required volume above floor":    {req: ResourceVector{RequiredVolume: "/home/me"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }},
-		"required volume below floor":    {req: ResourceVector{RequiredVolume: "/Volumes/CI"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }, reason: "/Volumes/CI has 1.0"},
-		"configured disk floor":          {mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(101) }, reason: "below the 101 GiB floor"},
-		"configured disk floor below 40": {mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(10); h.Report.Disks[1].FreeGB = 39.9 }, reason: "below the 40 GiB floor"},
-		"severe pressure":                {mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureSevere} }, reason: "severe OS pressure"},
+		"required volume below floor":    {queue: true, req: ResourceVector{RequiredVolume: "/Volumes/CI"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }, reason: "/Volumes/CI has 1.0"},
+		"configured disk floor":          {queue: true, mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(101) }, reason: "below the 101 GiB floor"},
+		"configured disk floor below 40": {queue: true, mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(10); h.Report.Disks[1].FreeGB = 39.9 }, reason: "below the 40 GiB floor"},
+		"severe pressure":                {queue: true, mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureSevere} }, reason: "severe OS pressure"},
 		"elevated pressure":              {mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureElevated} }},
 		"missing capability":             {req: ResourceVector{RequiredCapabilities: []string{"runsc"}}, reason: `missing capability "runsc"`},
 		"containers capability":          {req: ResourceVector{RequiredCapabilities: []string{"containers", "darwin"}}, mutate: func(h *Host) { h.Config.Containers = true }},
 		"sim user matches":               {req: ResourceVector{SimUser: "unfret"}, mutate: func(h *Host) { h.Config.SimUser = "unfret" }},
 		"sim user differs":               {req: ResourceVector{SimUser: "unfret"}, mutate: func(h *Host) { h.Config.SimUser = "ericlitman" }, reason: "simUser"},
 		"sim user unset on host":         {req: ResourceVector{SimUser: "unfret"}, reason: "simUser"},
+		"mac CI simulator counted once":  {req: macCI, mutate: macSlot("ci-mac-1-slot-1")},
+		"external simulator plus mac CI": {req: macCI, mutate: macSlot("external"), reason: "simulators full"},
 		"simulators free":                {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 4) }},
 		"simulators reserved":            {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 5) }, reason: "simulators full"},
 		"leased simulators not yet running": {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) {
@@ -219,6 +247,15 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, other := idleHost("mac-1", "darwin", 2000, 20000), idleHost("mac-2", "darwin", 4000, 40000)
+			if tc.req.T3 != nil {
+				h.Now = time.Unix(1800000000, 0)
+				h.Config.EnvironmentID = "env"
+				h.Config.Accounts = map[string][]string{"codex": {"direct"}}
+				h.Report.T3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "env", Projects: []telemetry.T3Project{{CanonicalKey: "github.com/org/repo", WorkspaceRoot: "/repo"}}}
+				h.Report.SampledAt, h.ControllerSampledAt = h.Now, h.Now
+				h.ControllerFreshness = telemetry.FreshnessFresh
+				h.ControllerT3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "ctrl", Links: []telemetry.T3Link{{EnvironmentID: "env", Access: "full-access", ExpiresAt: h.Now.Add(time.Hour)}}}
+			}
 			if tc.mutate != nil {
 				tc.mutate(&h)
 			}
@@ -239,8 +276,14 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 						t.Errorf("retained: slot %d is already taken", d.SlotIndex)
 					}
 				}
-			} else if d.Outcome != OutcomeRetainedHostUnreachable || d.Host != "" || !strings.Contains(d.Reason, tc.reason) {
-				t.Errorf("retained: got %s %q (%s), want unreachable for %q", d.Outcome, d.Host, d.Reason, tc.reason)
+			} else {
+				want := OutcomeRetainedHostUnreachable
+				if tc.queue {
+					want = OutcomeQueued
+				}
+				if d.Outcome != want || d.Host != "" || !strings.Contains(d.Reason, tc.reason) {
+					t.Errorf("retained: got %s %q (%s), want %s for %q", d.Outcome, d.Host, d.Reason, want, tc.reason)
+				}
 			}
 		})
 	}
@@ -272,5 +315,30 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	}
 	if d := Pick(ResourceVector{RetainedHost: "gone"}, []Host{idleHost("mac-1", "darwin", 1, 1)}); d.Outcome != OutcomeRetainedHostUnreachable {
 		t.Errorf("unregistered retained host: got %s", d.Outcome)
+	}
+}
+
+func TestAttributeWorkflowHolders(t *testing.T) {
+	lease := WorkflowLease{Host: "host", EnvironmentID: "controller", LeaseID: "assigned", DeliveryRunID: "delivery", ActiveRunIDs: []string{"child"}}
+	for name, tc := range map[string]struct{ host, env, run, explicit, want string }{
+		"delivery":          {"host", "controller", "delivery", "", "assigned"},
+		"descendant":        {"host", "controller", "child", "", "assigned"},
+		"other environment": {"host", "other", "child", "", ""},
+		"other host":        {"other", "controller", "child", "", ""},
+		"other run":         {"host", "controller", "other", "", ""},
+		"explicit":          {"host", "controller", "child", "existing", "existing"},
+	} {
+		h := idleHost(tc.host, "linux", 1, 1)
+		cached := []telemetry.SlotHolder{{Slot: 1, WorkflowEnvironmentID: tc.env, WorkflowRunID: tc.run, LeaseID: tc.explicit}}
+		h.Report.HeavySlotHolders = cached
+		h.Allocations = []Allocation{{LeaseID: lease.LeaseID}}
+		AttributeWorkflowHolders(h.Report, []WorkflowLease{lease})
+		if cached[0].LeaseID != tc.explicit || h.Report.HeavySlotHolders[0].LeaseID != tc.want {
+			t.Errorf("%s: cached=%v, attributed=%v", name, cached, h.Report.HeavySlotHolders)
+		}
+		leased, unleased := HeavyHolders(h.Report, h.Allocations)
+		if (leased == 1) != (tc.want == "assigned") || heavySlotsInUse(h) != 1+unleased {
+			t.Errorf("%s: leased=%d unleased=%d slots=%d", name, leased, unleased, heavySlotsInUse(h))
+		}
 	}
 }

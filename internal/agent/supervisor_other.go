@@ -1,4 +1,4 @@
-//go:build unix && !linux
+//go:build !linux && !darwin
 
 package agent
 
@@ -9,5 +9,5 @@ import (
 )
 
 func (a *Agent) supervise(context.Context) (http.Handler, error) {
-	return nil, errors.New("CI supervision requires Linux")
+	return nil, errors.New("CI supervision requires Linux or macOS")
 }

@@ -1,6 +1,9 @@
 package telemetry
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestParseDarwinIostatCPU(t *testing.T) {
 	cases := []struct {
@@ -70,9 +73,18 @@ func TestParseDarwinPressure(t *testing.T) {
 }
 
 func TestParseSimlockStatus(t *testing.T) {
-	raw := `{"devices":[],"capacity":{"ios":{"running":2,"maxRunning":12,"reserved":1,"overLimit":false,"limit":16,"warm":1,"used":2},"global":{"running":3}}}`
-	if got, err := parseSimlockStatus([]byte(raw)); err != nil || *got != (SimlockStatus{Running: 2, Reserved: 1, MaxRunning: 12, MaxDevices: 16}) {
-		t.Errorf("got %+v err=%v", got, err)
+	const capacity = `"capacity":{"ios":{"running":2,"maxRunning":12,"reserved":1,"overLimit":false,"limit":16,"warm":1,"used":2},"global":{"running":3}}`
+	for _, tc := range []struct {
+		raw        string
+		requesters []string
+	}{
+		{`{"devices":[],` + capacity + `}`, nil},
+		{`{"leases":[{"requesterId":"ci-mini-slot-1"},{},{"requesterId":""},{"requesterId":"external"},{"requesterId":"ci-mini-slot-1"}],` + capacity + `}`, []string{"ci-mini-slot-1", "external"}},
+	} {
+		want := &SimlockStatus{Running: 2, Reserved: 1, MaxRunning: 12, MaxDevices: 16, Requesters: tc.requesters}
+		if got, err := parseSimlockStatus([]byte(tc.raw)); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("got %+v err=%v, want %+v", got, err, want)
+		}
 	}
 	for _, bad := range []string{``, `{}`, `{"capacity":{"ios":{"running":2,"maxRunning":12,"limit":16}}}`} {
 		if got, err := parseSimlockStatus([]byte(bad)); err == nil {

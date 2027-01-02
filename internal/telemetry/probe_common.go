@@ -55,6 +55,21 @@ func (c *Collector) Collect(ctx context.Context) HostReport {
 	return rep
 }
 
+func (r *HostReport) AttachT3(sample *T3Report) {
+	r.T3 = sample
+	if sample == nil {
+		return
+	}
+	for i, h := range r.HeavySlotHolders {
+		if h.ThreadID != "" && h.LeaseID == "" {
+			if thread := sample.threads[h.ThreadID]; thread.WorkflowRunID != "" {
+				r.HeavySlotHolders[i].WorkflowEnvironmentID = thread.WorkflowEnvironmentID
+				r.HeavySlotHolders[i].WorkflowRunID = thread.WorkflowRunID
+			}
+		}
+	}
+}
+
 func isMountpoint(path string) bool {
 	var st, parent unix.Stat_t
 	return unix.Stat(path, &st) == nil && unix.Stat(filepath.Dir(path), &parent) == nil && st.Dev != parent.Dev
