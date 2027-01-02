@@ -1,6 +1,7 @@
 package scorer
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"testing"
@@ -54,7 +55,7 @@ func TestResolveT3Target(t *testing.T) {
 		}, StatusImpossible, ""},
 		"standby catalog": {func(_ *ResourceVector, h *Host) {
 			pool := h.Shhwitch.Pools["claudeAgent"]
-			pool[2].Models = append([]telemetry.ProviderModel{{ID: "claude-haiku-5"}}, pool[0].Models...)
+			pool[2].Models = append([]telemetry.ProviderModel{{ID: "claude-haiku-5", Options: []telemetry.ProviderModelOption{}}}, pool[0].Models...)
 		}, StatusEligible, primary},
 		"standby catalog mismatch": {func(_ *ResourceVector, h *Host) {
 			h.Shhwitch.Pools["claudeAgent"][2].Models = []telemetry.ProviderModel{{ID: "claude-haiku-5"}}
@@ -121,6 +122,34 @@ func TestResolveT3Target(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProviderInstancesEmptyOptions(t *testing.T) {
+	pool := []telemetry.ShhwitchPoolAccount{{InstanceID: "a", Enabled: true, Installed: true, Status: "ready"}}
+	if err := json.Unmarshal([]byte(`[{"id":"gemini-pro-orchestrator-neon"},{"id":"other","options":null}]`), &pool[0].Models); err != nil {
+		t.Fatal(err)
+	}
+	req := ModelRequirement{DriverKind: "gemini", Model: "gemini-pro-orchestrator-neon", Match: "exact"}
+	data, err := json.Marshal(providerInstances("gemini", []string{"a"}, pool, []ModelRequirement{req}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []ProviderInstance
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []telemetry.ProviderModel{
+		{ID: req.Model, Options: []telemetry.ProviderModelOption{}},
+		{ID: "other", Options: []telemetry.ProviderModelOption{}},
+	}
+	if len(got) != 1 || !reflect.DeepEqual(got[0].AdvertisedModels, want) {
+		t.Errorf("expected empty options arrays for both models, got %s", data)
+	}
+	for _, model := range pool[0].Models {
+		if model.Options != nil {
+			t.Errorf("pool options for %s changed to %#v", model.ID, model.Options)
+		}
 	}
 }
 
