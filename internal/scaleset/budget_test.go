@@ -83,7 +83,7 @@ func TestBudgetCapacities(t *testing.T) {
 					pending = append(pending, allocator.Request{ID: id, BasePriority: 3, CreatedAt: now, Resources: cfg.request(i + 1).Resources})
 				}
 			}
-			p, got := m.budget([]scorer.Host{h}, rows, tc.sets, pending, now)
+			p, got, _ := m.budget([]scorer.Host{h}, rows, tc.sets, pending, now)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
@@ -101,6 +101,14 @@ func TestBudgetCapacities(t *testing.T) {
 }
 
 func TestBudgetHosts(t *testing.T) {
+	mac := func(name string, score int) scorer.Host {
+		h := budgetHost(name, 8, 1)
+		h.Config.OS, h.Config.SingleCore, h.Config.MultiCore = "darwin", score, score
+		h.Config.CISlots = map[string]int{"ci-macos": 1}
+		h.Report.Disks[0].Path = "/Volumes/CI"
+		h.Report.Simlock = &telemetry.SimlockStatus{MaxRunning: 2}
+		return h
+	}
 	for _, tc := range []struct {
 		name         string
 		hosts        []scorer.Host
@@ -109,25 +117,29 @@ func TestBudgetHosts(t *testing.T) {
 		ordinary     scorer.ResourceVector
 		want         []string
 		wantOrdinary string
+		wantLaunch   string
+		wantWithdraw int
 	}{
-		{"assignment and idle probe before higher priority work", []scorer.Host{budgetHost("a", 8, 4)}, []demand{{assigned: 1}, {}}, []float64{2, 3}, scorer.ResourceVector{MemGB: 6}, []string{"a", "a"}, ""},
-		{"idle probe leaves the only host of ordinary work", []scorer.Host{budgetHost("a", 8, 4), budgetHost("b", 4, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8}, []string{"b"}, "a"},
+		{"assignment and idle probe before higher priority work", []scorer.Host{budgetHost("a", 8, 4)}, []demand{{assigned: 1}, {}}, []float64{2, 3}, scorer.ResourceVector{MemGB: 6}, []string{"a", "a"}, "", "a", 0},
+		{"idle probe leaves the only host of ordinary work", []scorer.Host{budgetHost("a", 8, 4), budgetHost("b", 4, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8}, []string{"b"}, "a", "", 1},
+		{"assignment launches faster Mac before reused probe", []scorer.Host{mac("studio", 1), mac("mini", 2)}, []demand{{offered: 1, assigned: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 9}, []string{"studiomini"}, "", "mini", 0},
+		{"idle probe stays on slower Mac", []scorer.Host{mac("studio", 1), mac("mini", 2)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 9}, []string{"studio"}, "", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
 			m := Manager{agingRate: 1.0 / 60}
 			rows := make([][]store.CIRunner, len(tc.sets))
 			for i, d := range tc.sets {
-				m.sets = append(m.sets, &scaleSet{id: i + 1, cfg: setConfig{CPUCores: 1, MemGB: tc.memGB[i]}})
+				m.sets = append(m.sets, &scaleSet{id: i + 1, cfg: setConfig{OS: tc.hosts[0].Config.OS, CPUCores: 1, MemGB: tc.memGB[i]}})
 				for range d.offered {
 					h := &tc.hosts[0]
 					slot := len(h.Allocations) + 1
 					lease := strconv.Itoa(slot)
-					h.Allocations = append(h.Allocations, scorer.Allocation{SlotKind: "ci-linux", SlotIndex: slot, LeaseID: lease})
+					h.Allocations = append(h.Allocations, scorer.Allocation{SlotKind: ciKind(h.Config.OS), SlotIndex: slot, LeaseID: lease})
 					rows[i] = append(rows[i], store.CIRunner{WorkerIdentity: telemetry.WorkerIdentity{Host: h.Config.Host, BootID: "boot", SlotIndex: slot, LeaseID: lease}, State: "offered", WorkerState: store.WorkerStarting, ScaleSetID: i + 1})
 				}
 			}
-			p, _ := m.budget(tc.hosts, rows, tc.sets, []allocator.Request{{ID: "ordinary", BasePriority: 1, CreatedAt: now, Resources: tc.ordinary}}, now)
+			p, _, chosen := m.budget(tc.hosts, rows, tc.sets, []allocator.Request{{ID: "ordinary", BasePriority: 1, CreatedAt: now, Resources: tc.ordinary}}, now)
 			got := make([]string, len(tc.sets))
 			for i, rs := range rows {
 				for _, r := range rs {
@@ -138,6 +150,20 @@ func TestBudgetHosts(t *testing.T) {
 			}
 			for _, r := range p.Offers {
 				got[r.ScaleSetID-1] += r.Decision.Host
+			}
+			if len(p.Withdraw) != tc.wantWithdraw {
+				t.Errorf("withdrew %d offers, want %d", len(p.Withdraw), tc.wantWithdraw)
+			}
+			if tc.wantLaunch != "" {
+				for _, offer := range p.Offers {
+					if offer.ScaleSetID == 1 {
+						rows[0] = append(rows[0], store.CIRunner{State: "offered", WorkerIdentity: telemetry.WorkerIdentity{Host: offer.Decision.Host, SlotIndex: offer.Decision.SlotIndex}})
+					}
+				}
+				prioritizeOffers(rows[0], chosen[0])
+				if rows[0][0].Host != tc.wantLaunch {
+					t.Errorf("first launch on %s, want %s", rows[0][0].Host, tc.wantLaunch)
+				}
 			}
 			if !slices.Equal(got, tc.want) || p.Queue[0].Decision.Host != tc.wantOrdinary {
 				t.Fatalf("got CI on %q and ordinary on %q, want %q and %q", got, p.Queue[0].Decision.Host, tc.want, tc.wantOrdinary)

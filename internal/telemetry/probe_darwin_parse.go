@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -64,6 +65,9 @@ func parseDarwinPressure(out string) *PressureSnapshot {
 
 func parseSimlockStatus(raw []byte) (*SimlockStatus, error) {
 	var payload struct {
+		Leases []struct {
+			RequesterID string `json:"requesterId"`
+		} `json:"leases"`
 		Capacity struct {
 			IOS *struct {
 				Running    *int `json:"running"`
@@ -80,10 +84,16 @@ func parseSimlockStatus(raw []byte) (*SimlockStatus, error) {
 	if ios == nil || ios.Running == nil || ios.Reserved == nil || ios.MaxRunning == nil || ios.Limit == nil {
 		return nil, errors.New("simlock status has no complete capacity.ios")
 	}
-	return &SimlockStatus{
+	status := &SimlockStatus{
 		Running:    *ios.Running,
 		Reserved:   *ios.Reserved,
 		MaxRunning: *ios.MaxRunning,
 		MaxDevices: *ios.Limit,
-	}, nil
+	}
+	for _, l := range payload.Leases {
+		if id := strings.TrimSpace(l.RequesterID); id != "" && !slices.Contains(status.Requesters, id) {
+			status.Requesters = append(status.Requesters, id)
+		}
+	}
+	return status, nil
 }

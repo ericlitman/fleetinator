@@ -270,7 +270,7 @@ func impossibleReason(req ResourceVector, h Host) string {
 }
 
 func hasCapability(cfg registry.HostConfig, capability string) bool {
-	return capability == cfg.OS || capability == "fleetinator-ci" && cfg.OS == "linux" ||
+	return capability == cfg.OS || capability == "fleetinator-ci" && (cfg.OS == "linux" || cfg.OS == "darwin") ||
 		capability == "containers" && cfg.Containers ||
 		slices.Contains(cfg.Capabilities, capability)
 }
@@ -315,9 +315,13 @@ func unhealthyReason(req ResourceVector, h Host) string {
 		}
 		leased := 0
 		for _, a := range h.Allocations {
-			if a.NeedsSimulator {
-				leased++
+			if !a.NeedsSimulator {
+				continue
 			}
+			if a.SlotKind == "ci-macos" && a.SlotIndex > 0 && slices.Contains(rep.Simlock.Requesters, fmt.Sprintf("ci-%s-slot-%d", h.Config.Host, a.SlotIndex)) {
+				continue
+			}
+			leased++
 		}
 		if rep.Simlock.Running+rep.Simlock.Reserved+leased >= rep.Simlock.MaxRunning {
 			return fmt.Sprintf("simulators full (%d running + %d reserved + %d leased of %d)", rep.Simlock.Running, rep.Simlock.Reserved, leased, rep.Simlock.MaxRunning)

@@ -43,6 +43,10 @@ type SlotLock struct {
 	file *os.File
 }
 
+func (s SlotLocks) path(kind string, index int) string {
+	return filepath.Join(s.dir, fmt.Sprintf("%s-%d.lock", kind, index))
+}
+
 // Acquire locks a physical slot without waiting. Hold the result from before worker activation until cleanup ends.
 func (s SlotLocks) Acquire(slotKind string, index int, meta LeaseMeta) (*SlotLock, error) {
 	if !slotKindRe.MatchString(slotKind) {
@@ -66,7 +70,7 @@ func (s SlotLocks) Acquire(slotKind string, index int, meta LeaseMeta) (*SlotLoc
 		return nil, fmt.Errorf("slot lock directory must have mode 0700 (got %04o)", info.Mode().Perm())
 	}
 
-	name := filepath.Join(s.dir, fmt.Sprintf("%s-%d.lock", slotKind, index))
+	name := s.path(slotKind, index)
 	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("open slot lock: %w", err)

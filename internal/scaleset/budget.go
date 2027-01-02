@@ -80,7 +80,7 @@ func reusableOffer(rows []store.CIRunner, offers map[string]store.CIRunner, h *s
 	return store.CIRunner{}, false
 }
 
-func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []demand, pending []allocator.Request, now time.Time) (store.CIPlan, []int) {
+func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []demand, pending []allocator.Request, now time.Time) (store.CIPlan, []int, [][]slot) {
 	p := store.CIPlan{Withdraw: make(map[string]store.CIRunner)}
 	queued := make(map[string]int)
 	for i, rs := range rows {
@@ -100,6 +100,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 		hosts[i].Allocations = slices.DeleteFunc(slices.Clone(h.Allocations), func(a scorer.Allocation) bool { _, ok := p.Withdraw[a.LeaseID]; return ok })
 	}
 	target := make([]int, len(sets))
+	chosen := make([][]slot, len(sets))
 	next := m.cursor
 	var ci, waitingOrdinary []allocator.Request
 	for _, r := range pending {
@@ -137,7 +138,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			if order < 0 {
 				d.Host, d.SlotIndex, d.Score, lease = c.Host, c.SlotIndex, c.Score, ""
 			}
-			if lease == "" {
+			if lease == "" && (!assigned || c.Host == d.Host) {
 				if r, ok := reusableOffer(rows[i], p.Withdraw, &hosts[byName[c.Host]], req.Resources.SlotKind); ok {
 					d.Host, d.SlotIndex, lease = r.Host, r.SlotIndex, r.LeaseID
 				}
@@ -146,6 +147,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 		allocator.Allocate(&hosts[byName[d.Host]], req.Resources, d.SlotIndex, now)
 		target[i]++
 		if assigned {
+			chosen[i] = append(chosen[i], slot{d.Host, d.SlotIndex})
 			next = (i + 1) % len(sets)
 		}
 		if lease != "" {
@@ -160,6 +162,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 	for _, q := range p.Queue {
 		if q.Decision.Outcome == scorer.OutcomePlaced {
 			i := queued[q.Request.ID]
+			chosen[i] = append(chosen[i], slot{q.Decision.Host, q.Decision.SlotIndex})
 			target[i]++
 			next = (i + 1) % len(sets)
 		}
@@ -215,7 +218,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			}
 		}
 	}
-	return p, target
+	return p, target, chosen
 }
 
 func summarize(rows []store.CIRunner, assigned int, hint bool) demand {

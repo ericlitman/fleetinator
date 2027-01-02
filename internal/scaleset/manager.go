@@ -301,10 +301,13 @@ func (m *Manager) reconcile(ctx context.Context) error {
 }
 
 func (m *Manager) offer(ctx context.Context, now time.Time) error {
+	var chosen [][]slot
 	withdrawing := make(map[string]bool)
 	current, err := m.db.OfferCI(ctx, now, m.fleet, func(current []store.CIRunner, hosts []scorer.Host, pending []allocator.Request) store.CIPlan {
 		rows, demands := m.inventory(current)
-		p, target := m.budget(hosts, rows, demands, pending, now)
+		var p store.CIPlan
+		var target []int
+		p, target, chosen = m.budget(hosts, rows, demands, pending, now)
 		held := make(map[string]bool)
 		for i, s := range m.sets {
 			d := demands[i]
@@ -362,6 +365,7 @@ func (m *Manager) offer(ctx context.Context, now time.Time) error {
 			}
 		}
 		p := PlanReconcile(d)
+		prioritizeOffers(rows[i], chosen[i])
 		for _, r := range rows[i] {
 			if r.State == "offered" && !withdrawing[r.LeaseID] && p.spawn > 0 {
 				m.cursor = (i + 1) % len(m.sets)
@@ -373,6 +377,18 @@ func (m *Manager) offer(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func prioritizeOffers(rows []store.CIRunner, chosen []slot) {
+	for _, key := range chosen {
+		for j, r := range rows {
+			if r.State == "offered" && r.Host == key.host && r.SlotIndex == key.index {
+				rows[0], rows[j] = rows[j], rows[0]
+				rows = rows[1:]
+				break
+			}
+		}
+	}
 }
 
 func (m *Manager) retiringSlots(rows [][]store.CIRunner, demands []demand) map[slot]*scaleSet {
