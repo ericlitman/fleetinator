@@ -124,6 +124,7 @@ const (
 )
 
 type Candidate struct {
+	t3Target      *T3LaunchTarget
 	queueRetained bool
 	Host          string          `json:"host"`
 	Status        CandidateStatus `json:"status"`
@@ -135,12 +136,13 @@ type Candidate struct {
 }
 
 type Decision struct {
-	Outcome    Outcome     `json:"outcome"`
-	Host       string      `json:"host,omitempty"`
-	SlotIndex  int         `json:"slotIndex,omitempty"`
-	Score      float64     `json:"score"`
-	Reason     string      `json:"reason,omitempty"`
-	Candidates []Candidate `json:"candidates"`
+	Outcome    Outcome         `json:"outcome"`
+	Host       string          `json:"host,omitempty"`
+	T3Target   *T3LaunchTarget `json:"t3Target,omitempty"`
+	SlotIndex  int             `json:"slotIndex,omitempty"`
+	Score      float64         `json:"score"`
+	Reason     string          `json:"reason,omitempty"`
+	Candidates []Candidate     `json:"candidates"`
 }
 
 func Pick(req ResourceVector, hosts []Host) Decision {
@@ -184,6 +186,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 	case len(d.Candidates) > 0 && d.Candidates[0].Status == StatusEligible:
 		best := d.Candidates[0]
 		d.Outcome, d.Host, d.SlotIndex, d.Score = OutcomePlaced, best.Host, best.SlotIndex, best.Score
+		d.T3Target = best.t3Target
 	case awaitingFirstReport, req.RetainedHost != "" && (d.Candidates[0].Status == StatusHeld || d.Candidates[0].Status == StatusFull || d.Candidates[0].queueRetained):
 		d.Outcome, d.Reason = OutcomeQueued, reasons(d.Candidates)
 	case req.RetainedHost != "":
@@ -234,11 +237,13 @@ func evaluate(req ResourceVector, h Host) Candidate {
 		return c
 	}
 	if req.T3 != nil {
-		_, c.Status, c.Reason = ResolveT3Target(req, h)
+		var target T3LaunchTarget
+		target, c.Status, c.Reason = ResolveT3Target(req, h)
 		if c.Status != StatusEligible {
 			c.queueRetained = c.Status == StatusUnavailable
 			return c
 		}
+		c.t3Target = &target
 	}
 	if reason := loadReason(req, h); reason != "" {
 		c.Status, c.Reason, c.queueRetained = StatusUnavailable, reason, true

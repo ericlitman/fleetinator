@@ -3,6 +3,7 @@ package scorer
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -40,6 +41,7 @@ type ProviderInstance struct {
 type T3LaunchTarget struct {
 	EnvironmentID     string                        `json:"environmentId"`
 	SSHTarget         string                        `json:"sshTarget"`
+	ProjectID         string                        `json:"projectId,omitempty"`
 	ProjectPath       string                        `json:"projectPath"`
 	LinkAccess        string                        `json:"linkAccess"`
 	ProviderInstances map[string][]ProviderInstance `json:"providerInstances"`
@@ -105,8 +107,8 @@ func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatu
 	if controller.EnvironmentID != t.ControllerEnvironmentID {
 		return target, StatusImpossible, "controller environment ID does not match"
 	}
-	path := selectProjectPath(h.Report.T3.Projects, t.Repo, t.CheckoutDir, t.PreferredProjects[cfg.Host], req.RetainedHost == cfg.Host)
-	if path == "" {
+	project, ok := selectProject(h.Report.T3.Projects, t.Repo, t.CheckoutDir, t.PreferredProjects[cfg.Host], req.RetainedHost == cfg.Host)
+	if !ok {
 		return target, StatusImpossible, "missing or ambiguous T3 checkout for " + t.Repo
 	}
 	accounts, ok := t.AccountsByHost[cfg.Host]
@@ -133,36 +135,36 @@ func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatu
 			return target, StatusImpossible, "no runnable provider for " + driver
 		}
 	}
-	return T3LaunchTarget{EnvironmentID: cfg.EnvironmentID, SSHTarget: cmp.Or(cfg.SSHTarget, cfg.Host), ProjectPath: path, LinkAccess: "full-access", ProviderInstances: providers}, StatusEligible, ""
+	return T3LaunchTarget{
+		EnvironmentID: cfg.EnvironmentID, SSHTarget: cmp.Or(cfg.SSHTarget, cfg.Host),
+		ProjectID: project.ProjectID, ProjectPath: project.WorkspaceRoot,
+		LinkAccess: "full-access", ProviderInstances: providers,
+	}, StatusEligible, ""
 }
 
-func selectProjectPath(projects []telemetry.T3Project, repo, dir, preferred string, retained bool) string {
+func selectProject(projects []telemetry.T3Project, repo, dir, preferred string, retained bool) (telemetry.T3Project, bool) {
 	key := "github.com/" + strings.ToLower(repo)
-	var paths []string
+	byPath := make(map[string]telemetry.T3Project)
 	for _, project := range projects {
-		if project.CanonicalKey == key {
-			paths = append(paths, project.WorkspaceRoot)
+		if project.CanonicalKey != key {
+			continue
+		}
+		id := byPath[project.WorkspaceRoot].ProjectID
+		if id == "" || project.ProjectID != "" && project.ProjectID < id {
+			byPath[project.WorkspaceRoot] = project
 		}
 	}
 	if preferred != "" {
-		if slices.Contains(paths, preferred) {
-			return preferred
-		}
-		if retained {
-			return ""
+		if project, ok := byPath[preferred]; ok || retained {
+			return project, ok
 		}
 	}
-	slices.Sort(paths)
-	paths = slices.Compact(paths)
-	for _, path := range paths {
-		if strings.HasSuffix(path, "/projects/"+dir) {
-			return path
+	for _, path := range slices.Sorted(maps.Keys(byPath)) {
+		if len(byPath) == 1 || strings.HasSuffix(path, "/projects/"+dir) {
+			return byPath[path], path != ""
 		}
 	}
-	if len(paths) == 1 {
-		return paths[0]
-	}
-	return ""
+	return telemetry.T3Project{}, false
 }
 
 func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoolAccount, requirements []ModelRequirement) []ProviderInstance {
