@@ -27,6 +27,11 @@ func TestConditions(t *testing.T) {
 	laptop.Report = &telemetry.HostReport{Disks: []telemetry.DiskVolume{{FreeGB: 5}}}
 	low := linux
 	low.Report = &telemetry.HostReport{BootID: "boot", CISupervised: true, RunscReady: true, Disks: []telemetry.DiskVolume{{Path: sandbox.VolumeRoot, FreeGB: 52}, {Path: "/", FreeGB: 39.9}}}
+	for _, report := range []*telemetry.HostReport{linux.Report, mac.Report, low.Report} {
+		report.CPUUsedPercent = new(1.0)
+		report.MemAvailRatio = new(0.5)
+		report.MemAvailGB = new(4.0)
+	}
 	req := scaleset.CIResources("linux")
 	req.CPUCores = 8
 	set := scaleset.Snapshot{Name: "build", Request: req, Scale: scaleset.Scale{Deaf: true}}

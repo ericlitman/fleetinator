@@ -12,11 +12,9 @@ import (
 )
 
 func (m *Monitor) Reaped(host, kind, id string) {
-	select {
-	case m.reaps <- map[string]any{"host": host, "kind": kind, "id": id}:
-	default:
-		m.Log.Warn("dropped orphan reap event", "id", id)
-	}
+	m.mu.Lock()
+	m.reaps = append(m.reaps, map[string]any{"host": host, "kind": kind, "id": id})
+	m.mu.Unlock()
 }
 
 func (m *Monitor) capture(ctx context.Context, event string, props map[string]any) {
@@ -41,9 +39,14 @@ func (m *Monitor) telemetry(ctx context.Context, cursor int64) {
 		select {
 		case <-ctx.Done():
 			return
-		case reap := <-m.reaps:
-			m.capture(ctx, "orphan_reap", reap)
 		case <-ticker.C:
+			m.mu.Lock()
+			reaps := m.reaps
+			m.reaps = nil
+			m.mu.Unlock()
+			for _, reap := range reaps {
+				m.capture(ctx, "orphan_reap", reap)
+			}
 			snap, err := m.snapshot(ctx)
 			if err != nil {
 				m.Log.Error("telemetry snapshot failed", "err", err)

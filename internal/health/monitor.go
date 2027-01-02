@@ -26,8 +26,8 @@ type Monitor struct {
 	Sets   *scaleset.Manager
 	Now    func() time.Time
 	Log    *slog.Logger
-	reaps  chan map[string]any
 	mu     sync.Mutex
+	reaps  []map[string]any
 	status Status
 }
 
@@ -54,7 +54,6 @@ func (m *Monitor) Start(ctx context.Context, wg *sync.WaitGroup) error {
 	if err != nil {
 		return err
 	}
-	m.reaps = make(chan map[string]any, len(m.Fleet()))
 	m.status.Open = []string{}
 	wg.Go(func() { m.telemetry(ctx, cursor) })
 	wg.Go(func() {

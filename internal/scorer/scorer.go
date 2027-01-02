@@ -387,6 +387,10 @@ func availabilityReason(h Host) string {
 		return "host is drained"
 	case slices.ContainsFunc(h.Allocations, func(a Allocation) bool { return a.Unknown }):
 		return "host has work in unknown state"
+	case h.Report.CPUUsedPercent == nil:
+		return "cpu telemetry missing"
+	case h.Report.MemAvailRatio == nil || h.Report.MemAvailGB == nil:
+		return "memory telemetry missing"
 	}
 	return ""
 }
@@ -397,12 +401,8 @@ func loadReason(req ResourceVector, h Host) string {
 	}
 	rep := h.Report
 	switch {
-	case rep.CPUUsedPercent == nil:
-		return "cpu telemetry missing"
 	case *rep.CPUUsedPercent >= maxCPUPercent:
 		return fmt.Sprintf("cpu %.1f%% >= %d%%", *rep.CPUUsedPercent, maxCPUPercent)
-	case rep.MemAvailRatio == nil || rep.MemAvailGB == nil:
-		return "memory telemetry missing"
 	case *rep.MemAvailRatio <= minMemAvailRatio:
 		return fmt.Sprintf("memory available ratio %.3f <= %.2f", *rep.MemAvailRatio, minMemAvailRatio)
 	case rep.Pressure != nil && rep.Pressure.Level == telemetry.PressureSevere:

@@ -387,6 +387,10 @@ func TestServing(t *testing.T) {
 		{"impossible", func(h *Host) { h.Config.TotalCPUCores = 2 }, false},
 		{"missing slot", func(h *Host) { h.Config.CISlots = nil }, false},
 		{"missing simulator", func(h *Host) { h.Report.Simlock = nil }, false},
+		{"missing CPU and memory telemetry", func(h *Host) {
+			h.Report.CPUUsedPercent = nil
+			h.Report.MemAvailRatio = nil
+		}, false},
 		{"probe failed", func(h *Host) { h.Report.HeavySlotError = "failed" }, false},
 		{"unknown", func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, false},
 		{"drained", func(h *Host) { h.Drained = true }, false},
