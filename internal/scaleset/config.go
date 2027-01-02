@@ -25,6 +25,7 @@ type config struct {
 }
 
 type setConfig struct {
+	OS       string   `json:"os,omitempty"`
 	Name     string   `json:"name"`
 	Group    string   `json:"runnerGroup"`
 	Labels   []string `json:"labels"`
@@ -32,11 +33,26 @@ type setConfig struct {
 	MemGB    float64  `json:"memGb"`
 }
 
+func ciKind(os string) string {
+	if os == "darwin" {
+		return "ci-macos"
+	}
+	return "ci-linux"
+}
+
 func (c setConfig) request(id int) store.CIRequest {
-	return store.CIRequest{ScaleSetID: id, ScaleSetName: c.Name, Resources: scorer.ResourceVector{
-		SlotKind: "ci-linux", WorkloadKind: "ci-linux", OS: "linux", CPUCores: c.CPUCores, MemGB: c.MemGB,
-		RequiredCapabilities: []string{"containers", "fleetinator-ci"},
-	}}
+	kind := ciKind(c.OS)
+	resources := scorer.ResourceVector{SlotKind: kind, WorkloadKind: kind, CPUCores: c.CPUCores, MemGB: c.MemGB}
+	if c.OS == "darwin" {
+		resources.OS = "darwin"
+		resources.RequiredCapabilities = []string{"fleetinator-ci"}
+		resources.RequiredVolume = "/Volumes/CI"
+		resources.NeedsSimulator = true
+	} else {
+		resources.OS = "linux"
+		resources.RequiredCapabilities = []string{"containers", "fleetinator-ci"}
+	}
+	return store.CIRequest{ScaleSetID: id, ScaleSetName: c.Name, Resources: resources}
 }
 
 func readConfig(path string) (config, error) {
@@ -52,7 +68,15 @@ func readConfig(path string) (config, error) {
 		return c, errors.New("invalid scale set configuration")
 	}
 	seen := make(map[string]bool)
-	for _, s := range c.Sets {
+	for i := range c.Sets {
+		s := &c.Sets[i]
+		switch s.OS {
+		case "":
+			s.OS = "linux"
+		case "linux", "darwin":
+		default:
+			return c, fmt.Errorf("scale set %q: os must be linux or darwin", s.Name)
+		}
 		key := strings.ToLower(s.Name)
 		if seen[key] || strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.Group) == "" || len(s.Labels) == 0 || s.CPUCores <= 0 || s.MemGB <= 0 {
 			return c, errors.New("each scale set requires a unique name, runner group, labels, positive cpuCores and memGb")
@@ -83,20 +107,13 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 	m := &Manager{config: c, github: client, db: db, fleet: fleet, agingRate: agingRate, log: log,
 		agents: make(map[string]agentClient), wake: make(chan struct{}, 1), results: make(chan pollResult, len(c.Sets))}
 	for _, h := range reg.Hosts {
-		if h.OS != "linux" {
-			continue
-		}
-		slots := h.CISlots["ci-linux"]
-		if h.Weight == 0 {
-			slots = 0
-		}
 		base, err := auth.BuildAuthenticatedEndpointURL(h.AgentURL, "agent", "v1", "workers")
 		if err == nil && (strings.Contains(base, "?") || tokens[h.Host] == "") {
 			err = errors.New("requires an authenticated agent URL and token")
 		}
 		if err == nil {
 			m.agents[h.Host] = agentClient{base: base, token: tokens[h.Host]}
-		} else if slots > 0 {
+		} else if h.Weight > 0 && h.CISlots[ciKind(h.OS)] > 0 {
 			return nil, fmt.Errorf("host %s agent: %s", h.Host, auth.SanitizeError(err))
 		}
 	}

@@ -150,6 +150,15 @@ func TestTierOrdering(t *testing.T) {
 
 func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	const slotCap = true
+	macCI := ResourceVector{OS: "darwin", SlotKind: "ci-macos", RequiredCapabilities: []string{"fleetinator-ci"}, RequiredVolume: "/Volumes/CI", NeedsSimulator: true}
+	macSlot := func(requester string) func(*Host) {
+		return func(h *Host) {
+			h.Config.CISlots["ci-macos"] = 2
+			h.Report.CISupervised = true
+			h.Report.Simlock = &telemetry.SimlockStatus{Running: 1, MaxRunning: 2, Requesters: []string{requester}}
+			h.Allocations = []Allocation{{SlotKind: "ci-macos", SlotIndex: 1, NeedsSimulator: true}}
+		}
+	}
 	sim := func(running, reserved int) *telemetry.SimlockStatus {
 		return &telemetry.SimlockStatus{Running: running, Reserved: reserved, MaxRunning: 10}
 	}
@@ -189,6 +198,8 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		"sim user matches":               {req: ResourceVector{SimUser: "unfret"}, mutate: func(h *Host) { h.Config.SimUser = "unfret" }},
 		"sim user differs":               {req: ResourceVector{SimUser: "unfret"}, mutate: func(h *Host) { h.Config.SimUser = "ericlitman" }, reason: "simUser"},
 		"sim user unset on host":         {req: ResourceVector{SimUser: "unfret"}, reason: "simUser"},
+		"mac CI simulator counted once":  {req: macCI, mutate: macSlot("ci-mac-1-slot-1")},
+		"external simulator plus mac CI": {req: macCI, mutate: macSlot("external"), reason: "simulators full"},
 		"simulators free":                {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 4) }},
 		"simulators reserved":            {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) { h.Report.Simlock = sim(5, 5) }, reason: "simulators full"},
 		"leased simulators not yet running": {req: ResourceVector{NeedsSimulator: true}, mutate: func(h *Host) {
