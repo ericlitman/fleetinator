@@ -117,22 +117,18 @@ func nextHost(hosts []server.HostStatus, stamps map[string][]string, pins map[st
 		if slots(h) == 0 {
 			continue
 		}
-		held := s.DrainReason == store.RunnerUpdate
-		if held && stamps[h.Host] == nil {
-			return registry.HostConfig{}, nil
+		if s.DrainReason == store.RunnerUpdate {
+			if stamps[h.Host] == nil {
+				return registry.HostConfig{}, nil
+			}
+			return h, nil
 		}
-		if !held && (s.Drained || stamps[h.Host] == nil || matches(h, stamps[h.Host], pins[h.OS])) {
+		if s.Drained || stamps[h.Host] == nil || matches(h, stamps[h.Host], pins[h.OS]) {
 			continue
 		}
 		if !hasPeer(hosts, h) {
 			blocked = fmt.Errorf("%s: no healthy CI peer", h.Host)
-			if held {
-				return registry.HostConfig{}, blocked
-			}
 			continue
-		}
-		if held {
-			return h, nil
 		}
 		if next.Host == "" {
 			next = h
@@ -174,9 +170,6 @@ func rollout(ctx context.Context, client Operator, dir string, h registry.HostCo
 	}
 	if !idle(status.CIRunners, h.Host) {
 		return nil
-	}
-	if !hasPeer(status.Hosts, h) {
-		return errors.New("no healthy CI peer")
 	}
 	if err := install(ctx, dir, h); err != nil {
 		return err

@@ -61,6 +61,7 @@ func TestNextHost(t *testing.T) {
 		{"revert", a, b, []string{"2.10.0", "2.10.0"}, current, "a", false},
 		{"missing stamp", a, b, []string{"", "2.9.0"}, current, "a", false},
 		{"resume first", a, held, old, current, "b", false},
+		{"resume without peer", operator, held, current, old, "b", false},
 		{"held unreachable", a, held, old, nil, "", false},
 		{"unreachable", a, b, nil, current, "", false},
 		{"operator hold", operator, b, old, current, "", false},

@@ -90,7 +90,7 @@ func pinPull(ctx context.Context, tag string) (pull, error) {
 			}
 		}
 	}
-	if open.Number == 0 {
+	if open.Number == 0 || !version.MatchString(open.Title+"\n"+open.Body) {
 		return open, nil
 	}
 	data, err = command(ctx, "", "gh", "pr", "view", strconv.Itoa(open.Number), "--repo", repo, "--json", "statusCheckRollup")
