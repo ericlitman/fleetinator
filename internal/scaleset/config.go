@@ -106,6 +106,10 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 	}
 	m := &Manager{config: c, github: client, db: db, fleet: fleet, agingRate: agingRate, log: log,
 		agents: make(map[string]agentClient), wake: make(chan struct{}, 1), results: make(chan pollResult, len(c.Sets))}
+	usedOS := make(map[string]bool)
+	for _, s := range c.Sets {
+		usedOS[s.OS] = true
+	}
 	for _, h := range reg.Hosts {
 		base, err := auth.BuildAuthenticatedEndpointURL(h.AgentURL, "agent", "v1", "workers")
 		if err == nil && (strings.Contains(base, "?") || tokens[h.Host] == "") {
@@ -113,7 +117,7 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 		}
 		if err == nil {
 			m.agents[h.Host] = agentClient{base: base, token: tokens[h.Host]}
-		} else if h.Weight > 0 && h.CISlots[ciKind(h.OS)] > 0 {
+		} else if usedOS[h.OS] && h.Weight > 0 && h.CISlots[ciKind(h.OS)] > 0 {
 			return nil, fmt.Errorf("host %s agent: %s", h.Host, auth.SanitizeError(err))
 		}
 	}

@@ -66,7 +66,7 @@ func (s *slot) runnerDir() string {
 
 func (launchd) claim(s *slot) error {
 	s.InvocationID = s.WorkerID
-	return nil
+	return removeStage(s.path("jit"))
 }
 
 func (l launchd) holder(index int) (*LeaseMeta, error) {
@@ -101,7 +101,13 @@ func (l launchd) available(s *slot) error {
 }
 
 func (launchd) start(s *slot, jit string) error {
-	return s.write("jit", []byte(jit))
+	if err := s.write("jit", []byte(jit)); err != nil {
+		return err
+	}
+	if err := exec.Command("launchctl", "kickstart", s.unit()).Run(); err != nil {
+		return errors.Join(err, removeStage(s.path("jit")))
+	}
+	return nil
 }
 
 func (launchd) stop(s *slot) error {
@@ -112,7 +118,7 @@ func (l launchd) inspect(s *slot) (telemetry.WorkerReport, error) {
 	r := s.WorkerReport
 	if _, err := os.Stat(s.path("jit")); err == nil {
 		r.State = "transition"
-		return r, exec.Command("launchctl", "kickstart", s.unit()).Run()
+		return r, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return r, err
 	}

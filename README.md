@@ -155,7 +155,7 @@ Each job gets a new runner in a free slot. Restrict the runner group to trusted 
    - On x86_64 Linux with Docker, run `sudo ops/linux/setup.sh "$USER" 2`, then `tailscale serve --bg --https=8326 http://127.0.0.1:8326`. Set `containers` to `true` and `ciSlots` to `{"ci-linux": 2}` in `hosts.json`.
    - On Apple silicon, sign in to the desktop as `ericlitman` with Xcode, Tailscale and `~/.local/bin/simlock` installed. Run `ops/darwin/setup.sh <host> 3`. It creates an uncapped APFS volume if `/Volumes/CI` is missing, preserves existing quotas, installs one LaunchAgent per slot and configures Tailscale Serve. Set `ciSlots` to `{"ci-macos": 3}`. Keep the desktop session active.
 
-2. Set each host's `agentUrl` to `https://<host>:8326` in `hosts.json`. Add `--listen 127.0.0.1:8326` to the agent command and restart it. On macOS, add both arguments as separate strings in the agent plist, then reload it with `launchctl bootout gui/$(id -u)/fleetinator-agent` and the bootstrap command above.
+2. Set each host's `agentUrl` to `https://<tailscale-fqdn>:8326` in `hosts.json`, using the machine's full Tailscale DNS name, such as `mac-1.example.ts.net`. Add `--listen 127.0.0.1:8326` to the agent command and restart it. On macOS, add both arguments as separate strings in the agent plist, then reload it with `launchctl bootout gui/$(id -u)/fleetinator-agent` and the bootstrap command above.
 3. Install a GitHub App with the organization permission "Self-hosted runners: Read and write". Configure one scale set per pool. The `os` field accepts `linux` (default) or `darwin`. A macOS placement requires free simulator capacity and space on `/Volumes/CI`.
 
    ```json
@@ -171,7 +171,7 @@ Select a pool with `runs-on` and its label. Use `CI_SLOT_NAME` for stable cache 
 
 ### Upgrades and recovery
 
-For a macOS binary upgrade, stage the executable on the same filesystem with `install -m 755 ./fleetinator ~/.local/bin/fleetinator.new`, then `mv ~/.local/bin/fleetinator.new ~/.local/bin/fleetinator`. Restart only the agent with `launchctl kickstart -k gui/$(id -u)/fleetinator-agent`. Each slot runs independently and holds its lock through cleanup. The agent resumes staged starts and tracks existing jobs. After reboot, log back in to restore the LaunchAgents.
+For a macOS binary upgrade, stage the executable on the same filesystem with `install -m 755 ./fleetinator ~/.local/bin/fleetinator.new`, then `mv ~/.local/bin/fleetinator.new ~/.local/bin/fleetinator`. Restart only the agent with `launchctl kickstart -k gui/$(id -u)/fleetinator-agent`. Each slot runs independently and holds its lock through cleanup. A restarted agent tracks existing jobs and discards starts that no slot has picked up. After reboot, log back in to restore the LaunchAgents.
 
 Runner self-update is off. Update the pinned version and digest in the platform setup script within 30 days of a newer release. Run `fleetinator drain <host>`, wait for jobs to finish, rerun setup and check `fleetinator status --json` before `fleetinator undrain <host>`. macOS setup skips locked slots. For a stuck slot, drain first and check `/Volumes/CI/slots/<k>/runner.log`, the desktop session and the CI mount. Restore the session or mount and restart the agent. Leave slot locks and boot records intact.
 

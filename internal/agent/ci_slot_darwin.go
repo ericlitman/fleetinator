@@ -36,37 +36,14 @@ func RunCISlot(index int) (err error) {
 	if json.Unmarshal(data, &s.WorkerReport) != nil || s.SlotIndex != index || s.BootID != filepath.Base(dir) || s.InvocationID != s.WorkerID || !workerID.MatchString(s.WorkerID) || s.LeaseID == "" {
 		return errConflict
 	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(signals)
 	lock, err := NewSlotLocks(home).Acquire("ci-macos", index, LeaseMeta{LeaseID: s.LeaseID, WorkerID: s.WorkerID})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Release()) }()
-	if _, err := os.Stat(s.path("jit")); err != nil {
-		return err
-	}
-	name := fmt.Sprintf("%s-slot-%d", s.Host, index)
-	env := append(os.Environ(), "CI_SLOT_NAME="+name, "CI_RUNNER_NAME="+name, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer", "LANG=en_US.UTF-8")
-	clean := func() {
-		cmd := exec.Command("/Volumes/CI/fleetinator/sim-clean.sh")
-		cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			slog.Warn("simulator cleanup failed", "err", err)
-		}
-		for _, file := range []string{".runner", ".credentials", ".credentials_rsaparams", ".fleetinator-pickup", "_diag"} {
-			if err := os.RemoveAll(filepath.Join(s.runnerDir(), file)); err != nil {
-				slog.Warn("runner cleanup failed", "err", err)
-			}
-		}
-	}
-	clean()
-	defer clean()
-	return s.listen(env)
-}
-
-func (s *slot) listen(env []string) error {
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
-	defer signal.Stop(signals)
 	jit, err := os.ReadFile(s.path("jit"))
 	if err != nil {
 		return err
@@ -74,6 +51,30 @@ func (s *slot) listen(env []string) error {
 	if err := os.Remove(s.path("jit")); err != nil {
 		return err
 	}
+	name := fmt.Sprintf("%s-slot-%d", s.Host, index)
+	env := append(os.Environ(), "CI_SLOT_NAME="+name, "CI_RUNNER_NAME="+name, "LANG=en_US.UTF-8")
+	clean := func() error {
+		cmd := exec.Command("/Volumes/CI/fleetinator/sim-clean.sh")
+		cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
+		err := cmd.Run()
+		for _, file := range []string{".runner", ".credentials", ".credentials_rsaparams", ".fleetinator-pickup", "_diag"} {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(s.runnerDir(), file)))
+		}
+		return err
+	}
+	if err := clean(); err != nil {
+		return fmt.Errorf("slot cleanup before run: %w", err)
+	}
+	defer func() {
+		if cleanErr := clean(); cleanErr != nil {
+			slog.Warn("slot cleanup after run failed", "err", cleanErr)
+			err = errors.Join(err, cleanErr)
+		}
+	}()
+	return s.listen(env, jit, signals)
+}
+
+func (s *slot) listen(env []string, jit []byte, signals <-chan os.Signal) error {
 	listener := exec.Command("./bin/Runner.Listener", "run")
 	listener.Dir, listener.Stdout, listener.Stderr = s.runnerDir(), os.Stdout, os.Stderr
 	listener.Env = append(env, "ACTIONS_RUNNER_INPUT_JITCONFIG="+string(jit), "ACTIONS_RUNNER_HOOK_JOB_STARTED=/Volumes/CI/fleetinator/fleetinator-ci-pickup.sh")

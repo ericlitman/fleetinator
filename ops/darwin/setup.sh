@@ -85,7 +85,6 @@ except BlockingIOError:
     <dict>
         <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>LANG</key><string>en_US.UTF-8</string>
-        <key>DEVELOPER_DIR</key><string>/Applications/Xcode.app/Contents/Developer</string>
         <key>CI_RUNNER_NAME</key><string>$host-slot-$k</string>
         <key>CI_SLOT_NAME</key><string>$host-slot-$k</string>
     </dict>
