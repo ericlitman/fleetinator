@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -151,6 +152,73 @@ func TestPriorityIsBounded(t *testing.T) {
 		req.WorkloadKind, req.BasePriority = "ci", priority
 		if _, err := req.Normalize(); (err == nil) != ok {
 			t.Errorf("priority %d: expected ok=%v, got %v", priority, ok, err)
+		}
+	}
+}
+
+func TestSlotLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		slot            string
+		lifecycle, want Lifecycle
+	}{
+		{"", "", LifecycleHeartbeat},
+		{"", LifecycleHeartbeat, LifecycleHeartbeat},
+		{"", LifecycleT3RunVerified, LifecycleT3RunVerified},
+		{"", LifecycleWorkerBacked, ""},
+		{"unfret-mac", "", LifecycleWorkerBacked},
+		{"unfret-mac", LifecycleWorkerBacked, LifecycleWorkerBacked},
+		{"unfret-mac", LifecycleHeartbeat, LifecycleHeartbeat},
+		{"unfret-mac", LifecycleT3RunVerified, ""},
+		{"ci-linux", LifecycleHeartbeat, ""},
+		{"ci-macos", LifecycleHeartbeat, ""},
+		{"unfret-linux", LifecycleHeartbeat, ""},
+		{"ci-linux", "", LifecycleWorkerBacked},
+	} {
+		req := ReservationRequest{IdempotencyKey: "key", BasePriority: 1, Lifecycle: tc.lifecycle,
+			ResourceVector: scorer.ResourceVector{WorkloadKind: "test", SlotKind: tc.slot}}
+		got, err := req.Normalize()
+		if (err != nil) != (tc.want == "") || err == nil && got.Lifecycle != tc.want {
+			t.Errorf("slot %q lifecycle %q: got %q, %v, want %q", tc.slot, tc.lifecycle, got.Lifecycle, err, tc.want)
+		}
+	}
+}
+
+func TestNormalizeExcludeHosts(t *testing.T) {
+	for _, tc := range []struct{ hosts, want []string }{
+		{nil, nil},
+		{[]string{}, nil},
+		{[]string{"studio", "mini", "studio"}, []string{"mini", "studio"}},
+	} {
+		req := ReservationRequest{IdempotencyKey: "key", BasePriority: 1,
+			ResourceVector: scorer.ResourceVector{WorkloadKind: "test", ExcludeHosts: tc.hosts}}
+		got, err := req.Normalize()
+		if err != nil || !slices.Equal(got.ExcludeHosts, tc.want) || (got.ExcludeHosts == nil) != (tc.want == nil) {
+			t.Errorf("excludeHosts %#v: got %#v, %v, want %#v", tc.hosts, got.ExcludeHosts, err, tc.want)
+		}
+	}
+}
+
+func TestMacSlotVacant(t *testing.T) {
+	for name, tc := range map[string]struct {
+		offset            time.Duration
+		freshness         telemetry.Freshness
+		label, probeError string
+		want              bool
+	}{
+		"before expiry":  {-time.Second, telemetry.FreshnessFresh, "", "", false},
+		"at expiry":      {0, telemetry.FreshnessFresh, "", "", false},
+		"vacant":         {time.Second, telemetry.FreshnessFresh, "", "", true},
+		"other holder":   {time.Second, telemetry.FreshnessFresh, "build", "", true},
+		"review running": {time.Second, telemetry.FreshnessFresh, "unfret-mac-worker", "", false},
+		"probe failed":   {time.Second, telemetry.FreshnessFresh, "", "probe failed", false},
+		"stale":          {time.Second, telemetry.FreshnessStale, "", "", false},
+	} {
+		report := telemetry.HostReport{SampledAt: testNow.Add(tc.offset), HeavySlotError: tc.probeError}
+		if tc.label != "" {
+			report.HeavySlotHolders = []telemetry.SlotHolder{{Label: tc.label}}
+		}
+		if got := macSlotVacant(report, tc.freshness, testNow); got != tc.want {
+			t.Errorf("%s: got vacant=%v, want %v", name, got, tc.want)
 		}
 	}
 }

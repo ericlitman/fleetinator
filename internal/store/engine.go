@@ -84,6 +84,10 @@ func (r ReservationRequest) Normalize() (ReservationRequest, error) {
 	switch {
 	case r.SlotKind != "" && (r.Lifecycle == "" || r.Lifecycle == LifecycleWorkerBacked):
 		r.Lifecycle = LifecycleWorkerBacked
+	case r.SlotKind == scorer.UnfretMacSlot:
+		if r.Lifecycle != LifecycleHeartbeat {
+			return r, fmt.Errorf("an unfret-mac request must use lifecycle %q or %q", LifecycleWorkerBacked, LifecycleHeartbeat)
+		}
 	case r.SlotKind != "":
 		return r, fmt.Errorf("a request with slotKind must use lifecycle %q", LifecycleWorkerBacked)
 	case r.Lifecycle == "" || r.Lifecycle == LifecycleHeartbeat:
@@ -92,6 +96,7 @@ func (r ReservationRequest) Normalize() (ReservationRequest, error) {
 		return r, fmt.Errorf("a request without slotKind must use lifecycle %q or %q", LifecycleHeartbeat, LifecycleT3RunVerified)
 	}
 	r.RequiredCapabilities = slices.Compact(slices.Sorted(slices.Values(r.RequiredCapabilities)))
+	r.ExcludeHosts = slices.Compact(slices.Sorted(slices.Values(r.ExcludeHosts)))
 	return r, nil
 }
 
@@ -628,6 +633,18 @@ func (s *Store) Heartbeat(ctx context.Context, assignmentID string, now time.Tim
 	})
 }
 
+func (s *Store) ReleaseReservation(ctx context.Context, reservationID string, now time.Time) (Reservation, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE reservations SET state = 'released', updated_at = ?
+		WHERE id = ? AND state = 'pending'`, now.UnixNano(), reservationID); err != nil {
+		return Reservation{}, err
+	}
+	res, err := s.Reservation(ctx, reservationID)
+	if err != nil || res.AssignmentID == "" {
+		return res, err
+	}
+	return s.ReleaseAssignment(ctx, res.AssignmentID, now)
+}
+
 // ReleaseAssignment releases a workerless assignment. A worker-backed assignment keeps its slot and its worker starts draining, unless the assignment is unknown.
 func (s *Store) ReleaseAssignment(ctx context.Context, assignmentID string, now time.Time) (Reservation, error) {
 	res, err := s.updateAssignment(ctx, assignmentID, func(tx *sql.Tx, a assignment) error {
@@ -747,18 +764,25 @@ func (s *Store) ReleasePreBoot(ctx context.Context, host string, currentBootID f
 	return released, err
 }
 
-// MarkSilent moves work to unknown when its host, or the caller that heartbeats it, has gone silent. The work keeps its capacity.
-func (s *Store) MarkSilent(ctx context.Context, now time.Time, hostLastSeen func(host string) (seen time.Time, silent bool)) error {
+func macSlotVacant(report telemetry.HostReport, freshness telemetry.Freshness, expiresAt time.Time) bool {
+	return freshness == telemetry.FreshnessFresh && report.SampledAt.After(expiresAt) && report.HeavySlotError == "" &&
+		!slices.ContainsFunc(report.HeavySlotHolders, func(h telemetry.SlotHolder) bool { return h.Label == scorer.UnfretMacWorker })
+}
+
+// MarkSilent keeps silent work in unknown state until a release or proof of vacancy.
+func (s *Store) MarkSilent(ctx context.Context, now time.Time, cache *telemetry.Cache) error {
 	type live struct {
-		reservationID, host string
-		lifecycle           Lifecycle
-		expiresAt           *int64
+		reservationID, host, slotKind string
+		state                         State
+		lifecycle                     Lifecycle
+		expiresAt                     *int64
 	}
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		rows, err := queryAll(ctx, tx, func(rows *sql.Rows) (l live, err error) {
-			return l, rows.Scan(&l.reservationID, &l.host, &l.lifecycle, &l.expiresAt)
-		}, `SELECT reservation_id, host, lifecycle, expires_at FROM assignments a WHERE state = 'active'
-			AND NOT EXISTS (SELECT 1 FROM ci_runners c WHERE c.worker_id=a.worker_id AND c.state='offered')`)
+			return l, rows.Scan(&l.reservationID, &l.host, &l.lifecycle, &l.expiresAt, &l.slotKind, &l.state)
+		}, `SELECT reservation_id, host, lifecycle, expires_at, slot_kind, state FROM assignments a
+			WHERE (state = 'active' OR (state = 'unknown' AND lifecycle = 'heartbeat' AND slot_kind = ?))
+			AND NOT EXISTS (SELECT 1 FROM ci_runners c WHERE c.worker_id=a.worker_id AND c.state='offered')`, scorer.UnfretMacSlot)
 		if err != nil {
 			return err
 		}
@@ -772,25 +796,35 @@ func (s *Store) MarkSilent(ctx context.Context, now time.Time, hostLastSeen func
 					continue
 				}
 			case LifecycleWorkerBacked:
-				seen, silent := hostLastSeen(l.host)
-				if !silent {
+				rec, freshness := cache.Get(l.host)
+				if freshness != telemetry.FreshnessSilent && freshness != telemetry.FreshnessMissing {
 					continue
 				}
 				var lastSeen int64
-				if !seen.IsZero() {
-					lastSeen = seen.UnixNano()
+				if !rec.ReceivedAt.IsZero() {
+					lastSeen = rec.ReceivedAt.UnixNano()
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE workers SET state = CASE state WHEN 'draining' THEN state ELSE 'unknown' END,
 					last_heartbeat_at = MAX(last_heartbeat_at, ?), updated_at = ? WHERE reservation_id = ?`, lastSeen, ts, l.reservationID); err != nil {
 					return err
 				}
 			}
-			args := []any{ts, l.reservationID}
-			if err := execAll(ctx, tx,
-				statement{`UPDATE reservations SET state = 'unknown', updated_at = ? WHERE id = ?`, args},
-				statement{`UPDATE assignments SET state = 'unknown', updated_at = ? WHERE reservation_id = ?`, args},
-			); err != nil {
-				return err
+			if l.state == StateActive {
+				args := []any{ts, l.reservationID}
+				if err := execAll(ctx, tx,
+					statement{`UPDATE reservations SET state = 'unknown', updated_at = ? WHERE id = ?`, args},
+					statement{`UPDATE assignments SET state = 'unknown', updated_at = ? WHERE reservation_id = ?`, args},
+				); err != nil {
+					return err
+				}
+			}
+			if l.lifecycle == LifecycleHeartbeat && l.slotKind == scorer.UnfretMacSlot {
+				rec, freshness := cache.Get(l.host)
+				if macSlotVacant(rec.Report, freshness, fromNanos(*l.expiresAt)) {
+					if err := setReleased(ctx, tx, l.reservationID, now); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		return nil

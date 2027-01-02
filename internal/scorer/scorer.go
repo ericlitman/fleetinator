@@ -14,7 +14,9 @@ import (
 )
 
 const (
-	OverflowCloud = "cloud"
+	OverflowCloud   = "cloud"
+	UnfretMacSlot   = "unfret-mac"
+	UnfretMacWorker = "unfret-mac-worker"
 
 	maxCPUPercent      = 95
 	minMemAvailRatio   = 0.05
@@ -30,6 +32,7 @@ type ResourceVector struct {
 	SimUser              string          `json:"simUser,omitempty"`
 	NeedsSimulator       bool            `json:"needsSimulator,omitempty"`
 	RequiredCapabilities []string        `json:"requiredCapabilities,omitempty"`
+	ExcludeHosts         []string        `json:"excludeHosts,omitempty"`
 	RequiredVolume       string          `json:"requiredVolume,omitempty"`
 	OS                   string          `json:"os,omitempty"`
 	AllowLaptop          bool            `json:"allowLaptop,omitempty"`
@@ -264,6 +267,9 @@ func tier(req ResourceVector, cfg registry.HostConfig) (int, bool) {
 
 func impossibleReason(req ResourceVector, h Host) string {
 	cfg := h.Config
+	if slices.Contains(req.ExcludeHosts, cfg.Host) {
+		return "excluded by caller"
+	}
 	if cfg.Weight <= 0 {
 		return "weight is 0"
 	}
@@ -391,17 +397,20 @@ func fullReason(req ResourceVector, h Host) string {
 	return ""
 }
 
+func needsHeavySlot(kind string) bool {
+	return kind == "" || kind == UnfretMacSlot
+}
+
 func freeSlot(req ResourceVector, h Host) (int, string) {
-	if req.SlotKind == "" {
-		if req.RetainedHost != "" {
-			return 0, ""
-		}
+	if req.RetainedHost == "" && needsHeavySlot(req.SlotKind) {
 		if h.Report.HeavySlotError != "" {
 			return 0, "heavy-run-turn probe error: " + h.Report.HeavySlotError
 		}
 		if heavySlotsInUse(h) >= h.Config.HeavyRunSlots {
 			return 0, fmt.Sprintf("all %d heavy-run-turn slots held", h.Config.HeavyRunSlots)
 		}
+	}
+	if req.SlotKind == "" {
 		return 0, ""
 	}
 	taken := make(map[int]bool)
@@ -421,7 +430,7 @@ func freeSlot(req ResourceVector, h Host) (int, string) {
 }
 
 func heavySlotsInUse(h Host) int {
-	unmatched := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return a.SlotKind != "" })
+	unmatched := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return !needsHeavySlot(a.SlotKind) })
 	slots := make(map[int]bool)
 	for _, holder := range h.Report.HeavySlotHolders {
 		slots[holder.Slot] = true
@@ -457,7 +466,13 @@ func HeavyHolders(rep *telemetry.HostReport, allocations []Allocation) (leased, 
 }
 
 func holds(holder telemetry.SlotHolder, a Allocation) bool {
-	return !holder.Malformed && holder.LeaseID != "" && holder.LeaseID == a.LeaseID
+	if holder.Malformed {
+		return false
+	}
+	if holder.LeaseID != "" {
+		return holder.LeaseID == a.LeaseID
+	}
+	return a.SlotKind == UnfretMacSlot && holder.Label == UnfretMacWorker
 }
 
 func effectiveCPU(h Host) float64 {
