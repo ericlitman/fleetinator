@@ -124,6 +124,24 @@ func parseWithTarget(fs *flag.FlagSet, target string, args []string, stderr io.W
 	return value, false, nil
 }
 
+func (c operatorClient) Status(ctx context.Context) (server.StatusResponse, error) {
+	var status server.StatusResponse
+	data, err := c.get(ctx, nil, "status")
+	if err == nil {
+		err = json.Unmarshal(data, &status)
+	}
+	return status, err
+}
+
+func (c operatorClient) SetDrained(ctx context.Context, host string, drained bool) error {
+	action := "undrain"
+	if drained {
+		action = "drain"
+	}
+	_, err := c.post(ctx, server.ReasonRequest{Reason: store.RunnerUpdate}, "hosts", host, action)
+	return err
+}
+
 func runDrain(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("drain", flag.ContinueOnError)
 	client := operatorFlags(fs)

@@ -19,6 +19,7 @@ import (
 	"github.com/ericlitman/fleetinator/internal/agent"
 	"github.com/ericlitman/fleetinator/internal/auth"
 	"github.com/ericlitman/fleetinator/internal/registry"
+	"github.com/ericlitman/fleetinator/internal/runnerupdate"
 	"github.com/ericlitman/fleetinator/internal/server"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -46,6 +47,13 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 		return runBackup(ctx, args[1:], stdout, stderr)
 	case "hosts":
 		return runHosts(args[1:], stdout, stderr)
+	case "runner-update":
+		fs := flag.NewFlagSet("runner-update", flag.ContinueOnError)
+		client := operatorFlags(fs)
+		if helped, err := parseFlags(fs, args[1:], stderr); err != nil || helped {
+			return err
+		}
+		return runnerupdate.Run(ctx, client)
 	case "drain":
 		return runDrain(ctx, args[1:], stdout, stderr)
 	case "undrain":
@@ -78,6 +86,7 @@ Commands:
   status     Show live fleet status from fleetinator server
   pick       Preview where a workload would be placed
   decisions  Show the placement audit log
+  runner-update  Propose and roll out GitHub Actions runner pins
   drain      Stop new placements on a host
   undrain    Allow placements on a drained host
   worker     Force-release a stuck worker slot

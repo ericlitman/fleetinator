@@ -135,6 +135,7 @@ type HostStatus struct {
 	Telemetry  *telemetry.HostReport         `json:"telemetry,omitempty"`
 	Shhwitch   *telemetry.ShhwitchHostHealth `json:"shhwitch,omitempty"`
 
+	DrainReason        string                      `json:"drainReason,omitempty"`
 	Drained            bool                        `json:"drained"`
 	UnknownCount       int                         `json:"unknownCount"`
 	ActiveReservations int                         `json:"activeReservations"`
@@ -208,6 +209,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Config:             cfg,
 			Freshness:          telemetry.FreshnessMissing,
 			Drained:            occupied.Drained,
+			DrainReason:        occupied.DrainReason,
 			ActiveReservations: len(occupied.Allocations),
 		}
 		for _, a := range occupied.Allocations {
