@@ -57,6 +57,7 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 		"malformed holder is unleased":                      {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "lease-1", CWD: "/w/tree", Malformed: true}}, nil, 4 + perSlot, 0, 1},
 		"slot from an agent without holders is unleased":    {0, nil, nil, []int{1, 3}, 2 * perSlot, 0, 2},
 		"Mac worker without a lease ID":                     {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, 4, 1, 0},
+		"Mac worker in a report older than the lease":       {0, []Allocation{{SlotKind: "unfret-mac", LeaseID: "review", CPUCores: 4, PendingSample: true}}, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, 4 + perSlot, 0, 1},
 		"other heavy job on the Mac":                        {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "build"}}, nil, 4 + perSlot, 0, 1},
 		"explicit lease takes precedence":                   {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker", LeaseID: "other"}}, nil, 4 + perSlot, 0, 1},
 		"Mac worker without a Mac lease":                    {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, nil, 4 + perSlot, 0, 1},

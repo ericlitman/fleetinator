@@ -199,25 +199,35 @@ func TestNormalizeExcludeHosts(t *testing.T) {
 }
 
 func TestMacSlotVacant(t *testing.T) {
+	type holders = []telemetry.SlotHolder
 	for name, tc := range map[string]struct {
-		offset            time.Duration
+		sampled, received time.Duration
 		freshness         telemetry.Freshness
-		label, probeError string
+		holders           holders
+		slots             []int
+		probeError        string
 		want              bool
 	}{
-		"before expiry":  {-time.Second, telemetry.FreshnessFresh, "", "", false},
-		"at expiry":      {0, telemetry.FreshnessFresh, "", "", false},
-		"vacant":         {time.Second, telemetry.FreshnessFresh, "", "", true},
-		"other holder":   {time.Second, telemetry.FreshnessFresh, "build", "", true},
-		"review running": {time.Second, telemetry.FreshnessFresh, "unfret-mac-worker", "", false},
-		"probe failed":   {time.Second, telemetry.FreshnessFresh, "", "probe failed", false},
-		"stale":          {time.Second, telemetry.FreshnessStale, "", "", false},
+		"before expiry":                    {-time.Second, -time.Second, telemetry.FreshnessFresh, nil, nil, "", false},
+		"at expiry":                        {0, 0, telemetry.FreshnessFresh, nil, nil, "", false},
+		"vacant":                           {time.Second, time.Second, telemetry.FreshnessFresh, nil, nil, "", true},
+		"agent clock ahead":                {time.Minute, -time.Second, telemetry.FreshnessFresh, nil, nil, "", false},
+		"agent clock behind":               {-time.Minute, time.Second, telemetry.FreshnessFresh, nil, nil, "", true},
+		"other holder":                     {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build"}}, []int{1}, "", true},
+		"other lease":                      {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build", LeaseID: "other"}}, []int{1}, "", true},
+		"review running":                   {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, "", false},
+		"review lease under another label": {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build", LeaseID: "review"}}, []int{1}, "", false},
+		"malformed holder":                 {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Malformed: true}}, []int{1}, "", false},
+		"legacy holder without a label":    {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Legacy: true}}, []int{1}, "", false},
+		"occupied slot without a holder":   {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build"}}, []int{1, 2}, "", false},
+		"probe failed":                     {time.Second, time.Second, telemetry.FreshnessFresh, nil, nil, "probe failed", false},
+		"stale":                            {time.Second, time.Second, telemetry.FreshnessStale, nil, nil, "", false},
 	} {
-		report := telemetry.HostReport{SampledAt: testNow.Add(tc.offset), HeavySlotError: tc.probeError}
-		if tc.label != "" {
-			report.HeavySlotHolders = []telemetry.SlotHolder{{Label: tc.label}}
+		rec := telemetry.CachedReport{
+			Report:     telemetry.HostReport{SampledAt: testNow.Add(tc.sampled), HeavySlotHolders: tc.holders, HeavySlots: tc.slots, HeavySlotError: tc.probeError},
+			ReceivedAt: testNow.Add(tc.received),
 		}
-		if got := macSlotVacant(report, tc.freshness, testNow); got != tc.want {
+		if got := macSlotVacant(rec, tc.freshness, "review", testNow); got != tc.want {
 			t.Errorf("%s: got vacant=%v, want %v", name, got, tc.want)
 		}
 	}

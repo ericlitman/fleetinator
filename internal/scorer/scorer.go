@@ -472,7 +472,7 @@ func holds(holder telemetry.SlotHolder, a Allocation) bool {
 	if holder.LeaseID != "" {
 		return holder.LeaseID == a.LeaseID
 	}
-	return a.SlotKind == UnfretMacSlot && holder.Label == UnfretMacWorker
+	return !a.PendingSample && a.SlotKind == UnfretMacSlot && holder.Label == UnfretMacWorker
 }
 
 func effectiveCPU(h Host) float64 {

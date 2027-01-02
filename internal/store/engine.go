@@ -764,23 +764,30 @@ func (s *Store) ReleasePreBoot(ctx context.Context, host string, currentBootID f
 	return released, err
 }
 
-func macSlotVacant(report telemetry.HostReport, freshness telemetry.Freshness, expiresAt time.Time) bool {
-	return freshness == telemetry.FreshnessFresh && report.SampledAt.After(expiresAt) && report.HeavySlotError == "" &&
-		!slices.ContainsFunc(report.HeavySlotHolders, func(h telemetry.SlotHolder) bool { return h.Label == scorer.UnfretMacWorker })
+func macSlotVacant(rec telemetry.CachedReport, freshness telemetry.Freshness, leaseID string, expiresAt time.Time) bool {
+	identified := make(map[int]bool)
+	for _, h := range rec.Report.HeavySlotHolders {
+		if h.Malformed || h.Label == "" || h.LeaseID == leaseID || (h.LeaseID == "" && h.Label == scorer.UnfretMacWorker) {
+			return false
+		}
+		identified[h.Slot] = true
+	}
+	return freshness == telemetry.FreshnessFresh && rec.ReceivedAt.After(expiresAt) && rec.Report.HeavySlotError == "" &&
+		!slices.ContainsFunc(rec.Report.HeavySlots, func(slot int) bool { return !identified[slot] })
 }
 
 // MarkSilent keeps silent work in unknown state until a release or proof of vacancy.
 func (s *Store) MarkSilent(ctx context.Context, now time.Time, cache *telemetry.Cache) error {
 	type live struct {
-		reservationID, host, slotKind string
-		state                         State
-		lifecycle                     Lifecycle
-		expiresAt                     *int64
+		reservationID, leaseID, host, slotKind string
+		state                                  State
+		lifecycle                              Lifecycle
+		expiresAt                              *int64
 	}
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		rows, err := queryAll(ctx, tx, func(rows *sql.Rows) (l live, err error) {
-			return l, rows.Scan(&l.reservationID, &l.host, &l.lifecycle, &l.expiresAt, &l.slotKind, &l.state)
-		}, `SELECT reservation_id, host, lifecycle, expires_at, slot_kind, state FROM assignments a
+			return l, rows.Scan(&l.reservationID, &l.leaseID, &l.host, &l.lifecycle, &l.expiresAt, &l.slotKind, &l.state)
+		}, `SELECT reservation_id, lease_id, host, lifecycle, expires_at, slot_kind, state FROM assignments a
 			WHERE (state = 'active' OR (state = 'unknown' AND lifecycle = 'heartbeat' AND slot_kind = ?))
 			AND NOT EXISTS (SELECT 1 FROM ci_runners c WHERE c.worker_id=a.worker_id AND c.state='offered')`, scorer.UnfretMacSlot)
 		if err != nil {
@@ -820,7 +827,7 @@ func (s *Store) MarkSilent(ctx context.Context, now time.Time, cache *telemetry.
 			}
 			if l.lifecycle == LifecycleHeartbeat && l.slotKind == scorer.UnfretMacSlot {
 				rec, freshness := cache.Get(l.host)
-				if macSlotVacant(rec.Report, freshness, fromNanos(*l.expiresAt)) {
+				if macSlotVacant(rec, freshness, l.leaseID, fromNanos(*l.expiresAt)) {
 					if err := setReleased(ctx, tx, l.reservationID, now); err != nil {
 						return err
 					}
