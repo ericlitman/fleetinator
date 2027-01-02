@@ -180,7 +180,12 @@ func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoo
 		if a.Availability == "unavailable" {
 			continue
 		}
-		entry := ProviderInstance{DriverKind: driver, ProviderInstanceID: id, AdvertisedModels: a.Models}
+		entry := ProviderInstance{DriverKind: driver, ProviderInstanceID: id, AdvertisedModels: slices.Clone(a.Models)}
+		for i := range entry.AdvertisedModels {
+			if entry.AdvertisedModels[i].Options == nil {
+				entry.AdvertisedModels[i].Options = []telemetry.ProviderModelOption{}
+			}
+		}
 		satisfies := !slices.ContainsFunc(requirements, func(r ModelRequirement) bool {
 			return r.DriverKind == driver && !slices.ContainsFunc(a.Models, r.matches)
 		})
