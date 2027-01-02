@@ -28,6 +28,25 @@ CGO_ENABLED=0 go build .
 
 The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup.
 
+The `data-retention` export includes each host’s `os` (`linux` or `darwin`). The `workflow-hosts` export preserves each provider’s account order.
+
+## Fleet health
+
+The server checks health every five seconds. Supply `HARK_INFRA_WEBHOOK_URL`, `HARK_INFRA_ONCALL_GROUP_ID` and `POSTHOG_PROJECT_TOKEN` in its environment. Authenticated `GET /v1/status` and `fleetinator status --json` show open Hark keys in `alerts.open` and the most recent send failure in `alerts.lastSendError`.
+
+| Hark key | Condition |
+| --- | --- |
+| `fleetinator:pool-empty:<kind>` | No always-on host can serve one of the scale sets or Unfret requests in the pool. Busy hosts still count. |
+| `fleetinator:agent-silent:<host>` | An always-on agent has no fresh report. |
+| `fleetinator:scaleset-deaf:<set>` | Five minutes have passed without a successful poll since opening or polling began. |
+| `fleetinator:disk-low:<host>` | A fresh report from an always-on host shows a volume below 40 GiB. A missing disk report or low volume pauses recovery. |
+
+The infrastructure route gets a low-urgency page after one continuous minute of trouble and a reminder after four hours open. Five continuous healthy minutes resolve the key, including after a server restart.
+
+PostHog receives `fleetinator_placement_decision` for new decisions, `fleetinator_scaleset_scale` for scale changes, `fleetinator_orphan_reap` for worker and sandbox cleanup, and `fleetinator_agent_health` on transitions and every five minutes. Use the last event for a missing-data alert. Events disable person profiles.
+
+To send a **real page** for an isolated pool, run `FLEETINATOR_HARK_DRILL=1 secrets-run agent-tooling studio2 -- go test -count=1 -v -run '^TestHarkDrill$' ./internal/health`. The drill also requires `HARK_AGENT_TOKEN` and `~/projects/internal-ops/data-retention/hark`. It checks delivery, deduplication after restart and automatic resolution after undrain.
+
 ## Placement API
 
 All requests take the operator token, except `confirm-exit`, which takes the token of the worker's host.

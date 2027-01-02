@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	gh "github.com/actions/scaleset"
@@ -20,6 +21,7 @@ import (
 )
 
 type Manager struct {
+	reaped    func(host, kind, id string)
 	config    config
 	github    *gh.Client
 	db        *store.Store
@@ -39,6 +41,9 @@ type slot struct {
 }
 
 type scaleSet struct {
+	deafSince                              time.Time
+	scale                                  Scale
+	snapshot                               atomic.Pointer[Snapshot]
 	cfg                                    setConfig
 	id                                     int
 	session                                *gh.MessageSessionClient
@@ -129,10 +134,12 @@ func (m *Manager) Run(ctx context.Context) {
 				done()
 				continue
 			}
-			if err := m.receive(ctx, result); err != nil {
+			refreshed, err := m.receive(ctx, result)
+			if err != nil {
 				m.log.Warn("cannot process scale set observation", "set", s.cfg.Name, "err", err)
 				continue
 			}
+			s.finishPoll(refreshed)
 			if result.msg != nil || !result.canceled {
 				s.outstanding = s.polling
 			}
@@ -160,28 +167,28 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
-func (m *Manager) receive(ctx context.Context, result pollResult) error {
+func (m *Manager) receive(ctx context.Context, result pollResult) (refreshed bool, err error) {
 	s, msg := result.set, result.msg
 	if msg == nil {
 		if result.canceled {
 			waiting, err := m.db.HasUnackedExits(ctx, s.id, result.begin)
 			if err != nil || !waiting {
-				return err
+				return false, err
 			}
 		}
 		set, err := m.github.GetRunnerScaleSetByID(ctx, s.id)
 		if err != nil {
-			return fmt.Errorf("cannot refresh scale set statistics: %s", githubError(err))
+			return false, fmt.Errorf("cannot refresh scale set statistics: %s", githubError(err))
 		}
 		if set == nil || set.Statistics == nil {
-			return errors.New("scale set statistics missing")
+			return false, errors.New("scale set statistics missing")
 		}
 		s.stats = set.Statistics
 		if !result.canceled && s.polling > 0 {
 			s.hint = false
 			m.cursor = (slices.Index(m.sets, s) + 1) % len(m.sets)
 		}
-		return m.db.AckExits(ctx, s.id, result.begin)
+		return true, m.db.AckExits(ctx, s.id, result.begin)
 	}
 	record := func(id int, name string, base gh.JobMessageBase, completed bool) error {
 		job := store.CIJob{WorkflowRunID: base.WorkflowRunID, Repository: base.OwnerName + "/" + base.RepositoryName, JobID: base.JobID, JobDisplayName: base.JobDisplayName, EventName: base.EventName}
@@ -189,16 +196,16 @@ func (m *Manager) receive(ctx context.Context, result pollResult) error {
 	}
 	for _, start := range msg.JobStartedMessages {
 		if err := record(start.RunnerID, start.RunnerName, start.JobMessageBase, false); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, end := range msg.JobCompletedMessages {
 		if err := record(end.RunnerID, end.RunnerName, end.JobMessageBase, true); err != nil {
-			return err
+			return false, err
 		}
 	}
 	s.stats = msg.Statistics
-	return nil
+	return true, nil
 }
 
 func (m *Manager) poll(ctx context.Context, wake bool) {
@@ -217,8 +224,13 @@ func (m *Manager) poll(ctx context.Context, wake bool) {
 		s.polling = max(0, s.capacity)
 		s.outstanding = max(s.outstanding, s.polling)
 		session, last, capacity := s.session, s.lastID, s.polling
+		begin := time.Now()
+		if s.deafSince.IsZero() {
+			s.deafSince = begin
+			s.publish()
+		}
 		go func() {
-			result := pollResult{set: s, begin: time.Now()}
+			result := pollResult{set: s, begin: begin}
 			if session == nil {
 				result.id, result.session, result.err = m.open(poll, s.cfg)
 			} else {
@@ -240,6 +252,11 @@ func (m *Manager) inventory(rows []store.CIRunner) ([][]store.CIRunner, []demand
 	for i, s := range m.sets {
 		if s.session == nil {
 			demands[i] = demand{unknown: true, unopened: true}
+			for _, r := range rows {
+				if r.State == "running" && strings.EqualFold(r.ScaleSetName, s.cfg.Name) {
+					demands[i].running++
+				}
+			}
 			continue
 		}
 		for _, r := range rows {
@@ -364,6 +381,8 @@ func (m *Manager) offer(ctx context.Context, now time.Time) error {
 				s.capacity--
 			}
 		}
+		s.scale = Scale{Desired: d.assigned, Running: d.running, Offered: d.offered, Capacity: s.capacity}
+		s.publish()
 		p := PlanReconcile(d)
 		prioritizeOffers(rows[i], chosen[i])
 		for _, r := range rows[i] {
@@ -483,7 +502,11 @@ func (m *Manager) recover(ctx context.Context, r store.CIRunner, reap bool) erro
 		if err := m.remove(ctx, r); err != nil && !errors.Is(err, gh.RunnerNotFoundError) {
 			return err
 		}
-		return m.db.ReleaseCI(ctx, r, "agent fenced absent worker", time.Now())
+		if err := m.db.ReleaseCI(ctx, r, "agent fenced absent worker", time.Now()); err != nil {
+			return err
+		}
+		m.reaped(r.Host, r.ScaleSetName, r.WorkerID)
+		return nil
 	}
 	if w.State == "running" {
 		return m.db.MarkWorkerRunning(ctx, r, time.Now())
@@ -512,8 +535,11 @@ func (m *Manager) recover(ctx context.Context, r store.CIRunner, reap bool) erro
 			return err
 		}
 	}
-	_, err = agent.call(ctx, "reap", w, "")
-	return err
+	if _, err = agent.call(ctx, "reap", w, ""); err != nil {
+		return err
+	}
+	m.reaped(r.Host, r.ScaleSetName, r.WorkerID)
+	return nil
 }
 
 func (m *Manager) remove(ctx context.Context, r store.CIRunner) error {

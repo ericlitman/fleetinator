@@ -2,6 +2,7 @@ package registry
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,9 +34,9 @@ func sampleJSON() []byte {
       "heavyRunSlots": 3,
       "ciSlots": {"ci-linux": 2},
       "accounts": {
-        "codex": ["codex_a"],
+        "codex": ["codex_z", "codex_a"],
         "claudeAgent": ["claudeAgent"],
-        "antigravity": ["agy_a"]
+        "antigravity": ["agy_b", "agy_a"]
       },
       "runners": ["t3-server"],
       "roots": ["~/worktrees"],
@@ -156,6 +157,17 @@ func TestExportWorkflowHostsAndDataRetention(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(drBytes)), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 JSONL lines, got %d", len(lines))
+	}
+	for i, host := range reg.Hosts {
+		var entry dataRetentionHost
+		if err := json.Unmarshal([]byte(lines[i]), &entry); err != nil || entry.OS != host.OS {
+			t.Errorf("%s data-retention OS = %q, want %q (err %v)", host.Host, entry.OS, host.OS, err)
+		}
+		for provider, accounts := range host.Accounts {
+			if got := wf[0].Fleet[i].Accounts[provider]; !slices.Equal(got, accounts) {
+				t.Errorf("%s %s order = %v, want %v", host.Host, provider, got, accounts)
+			}
+		}
 	}
 	var row map[string]any
 	if err := json.Unmarshal([]byte(lines[1]), &row); err != nil {

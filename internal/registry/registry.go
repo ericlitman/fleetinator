@@ -260,6 +260,7 @@ func (r Registry) ExportWorkflowHosts() ([]byte, error) {
 }
 
 type dataRetentionHost struct {
+	OS                string            `json:"os,omitempty"`
 	Host              string            `json:"host"`
 	Runners           []string          `json:"runners,omitempty"`
 	Roots             []string          `json:"roots,omitempty"`
@@ -281,6 +282,7 @@ func (r Registry) ExportDataRetention() ([]byte, error) {
 	var buf bytes.Buffer
 	for _, h := range r.Hosts {
 		entry := dataRetentionHost{
+			OS:                h.OS,
 			Host:              h.Host,
 			Runners:           h.Runners,
 			Roots:             h.Roots,
