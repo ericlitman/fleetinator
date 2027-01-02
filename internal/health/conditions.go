@@ -28,6 +28,7 @@ type Condition struct {
 	Key     string
 	Reading reading
 	Message string
+	Disks   []telemetry.DiskVolume
 }
 
 func check(problem bool) reading {
@@ -37,24 +38,33 @@ func check(problem bool) reading {
 	return clear
 }
 
-func disk(h scorer.Host) reading {
-	if h.Freshness != telemetry.FreshnessFresh || h.Report == nil || len(h.Report.Disks) == 0 {
+func freshDisks(h scorer.Host) []telemetry.DiskVolume {
+	if h.Freshness != telemetry.FreshnessFresh || h.Report == nil {
+		return nil
+	}
+	return h.Report.Disks
+}
+
+func low(d telemetry.DiskVolume) bool { return d.FreeGB < 40 }
+
+func disk(disks []telemetry.DiskVolume) reading {
+	if len(disks) == 0 {
 		return unknown
 	}
-	return check(slices.ContainsFunc(h.Report.Disks, func(d telemetry.DiskVolume) bool { return d.FreeGB < 40 }))
+	return check(slices.ContainsFunc(disks, low))
 }
 
 func Conditions(s Snapshot) []Condition {
 	var out []Condition
 	pools := make(map[string][]scorer.ResourceVector)
 	for _, set := range s.Sets {
-		out = append(out, Condition{"fleetinator:scaleset-deaf:" + set.Name, check(set.Scale.Deaf), "No successful poll for " + set.Name + " in five minutes"})
+		out = append(out, Condition{"fleetinator:scaleset-deaf:" + set.Name, check(set.Scale.Deaf), "No successful poll for " + set.Name + " in five minutes", nil})
 		kind := set.Request.SlotKind
 		pools[kind] = append(pools[kind], set.Request)
 	}
 	for _, h := range s.Hosts {
-		for kind := range h.Config.CISlots {
-			if _, ok := pools[kind]; ok {
+		for kind, count := range h.Config.CISlots {
+			if _, ok := pools[kind]; ok || count == 0 {
 				continue
 			}
 			var req scorer.ResourceVector
@@ -75,26 +85,27 @@ func Conditions(s Snapshot) []Condition {
 		if !h.Config.AlwaysOn {
 			continue
 		}
-		host := h.Config.Host
+		host, disks := h.Config.Host, freshDisks(h)
 		out = append(out,
-			Condition{"fleetinator:agent-silent:" + host, check(h.Freshness != telemetry.FreshnessFresh), "No fresh telemetry from " + host},
-			Condition{"fleetinator:disk-low:" + host, disk(h), "Less than 40 GiB free on " + host})
+			Condition{"fleetinator:agent-silent:" + host, check(h.Freshness != telemetry.FreshnessFresh), "No fresh telemetry from " + host, nil},
+			Condition{"fleetinator:disk-low:" + host, disk(disks), "Less than 40 GiB free on " + host, disks})
 	}
 	for _, kind := range slices.Sorted(maps.Keys(pools)) {
-		serving := slices.ContainsFunc(pools[kind], func(req scorer.ResourceVector) bool {
-			return slices.ContainsFunc(s.Hosts, func(h scorer.Host) bool {
+		unserved := slices.ContainsFunc(pools[kind], func(req scorer.ResourceVector) bool {
+			return !slices.ContainsFunc(s.Hosts, func(h scorer.Host) bool {
 				return h.Config.AlwaysOn && scorer.Serving(req, h)
 			})
 		})
-		out = append(out, Condition{"fleetinator:pool-empty:" + kind, check(!serving), "No always-on host can serve " + kind})
+		out = append(out, Condition{"fleetinator:pool-empty:" + kind, check(unserved), "No always-on host can serve some " + kind + " requests", nil})
 	}
 	return out
 }
 
 type State struct {
-	Reading       reading
-	Since, Opened time.Time
-	Resolved      bool
+	Reading           reading
+	Since, Opened     time.Time
+	Resolved, Sending bool
+	LowVolumes        []string
 }
 
 type Action string
@@ -106,23 +117,35 @@ const (
 )
 
 func Step(s State, c Condition, now time.Time) (State, Action) {
+	for _, d := range c.Disks {
+		s.LowVolumes = slices.DeleteFunc(slices.Clone(s.LowVolumes), func(path string) bool { return path == d.Path })
+		if low(d) {
+			s.LowVolumes = append(s.LowVolumes, d.Path)
+		}
+	}
+	if c.Reading == clear && len(s.LowVolumes) > 0 {
+		c.Reading = unknown
+	}
 	if c.Reading != s.Reading {
 		s.Reading, s.Since = c.Reading, now
+	}
+	if s.Sending {
+		return s, ""
 	}
 	elapsed := now.Sub(s.Since)
 	switch c.Reading {
 	case bad:
 		if s.Opened.IsZero() && elapsed >= time.Minute {
-			s.Opened, s.Resolved = now, false
+			s.Sending = true
 			return s, page
 		}
 		if !s.Opened.IsZero() && now.Sub(s.Opened) >= 4*time.Hour {
-			s.Opened = now
+			s.Sending = true
 			return s, remind
 		}
 	case clear:
 		if !s.Resolved && elapsed >= 5*time.Minute {
-			s.Opened, s.Resolved = time.Time{}, true
+			s.Sending = true
 			return s, resolve
 		}
 	}

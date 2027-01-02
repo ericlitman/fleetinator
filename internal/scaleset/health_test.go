@@ -8,22 +8,20 @@ import (
 func TestDeafSince(t *testing.T) {
 	first := time.Unix(100, 0)
 	for _, tc := range []struct {
-		name                     string
-		streak, canceled, failed bool
-		want                     pollHealth
+		name      string
+		refreshed bool
+		want      time.Time
 	}{
-		{"open fails", false, false, true, pollHealth{first, true}},
-		{"poll fails again", true, false, true, pollHealth{first, true}},
-		{"capacity changed", false, true, false, pollHealth{}},
-		{"capacity changed during outage", true, true, false, pollHealth{first, true}},
-		{"poll recovered", true, false, false, pollHealth{}},
-		{"poll succeeded", false, false, false, pollHealth{}},
+		{"canceled without a response", false, first},
+		{"poll succeeded", true, time.Time{}},
 	} {
-		if got := (pollHealth{first, tc.streak}).finish(tc.canceled, tc.failed); got != tc.want {
-			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
+		set := &scaleSet{deafSince: first}
+		set.finishPoll(tc.refreshed)
+		if set.deafSince != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, set.deafSince, tc.want)
 		}
 	}
-	set := &scaleSet{polls: pollHealth{since: first}}
+	set := &scaleSet{deafSince: first}
 	set.publish()
 	m := &Manager{sets: []*scaleSet{set}}
 	for _, age := range []time.Duration{5*time.Minute - time.Nanosecond, 5 * time.Minute} {

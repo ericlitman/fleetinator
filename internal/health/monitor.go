@@ -56,60 +56,87 @@ func (m *Monitor) Start(ctx context.Context, wg *sync.WaitGroup) error {
 	}
 	m.status.Open = []string{}
 	wg.Go(func() { m.telemetry(ctx, cursor) })
-	wg.Go(func() {
-		states := make(map[string]State)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				snapshot, err := m.snapshot(ctx)
-				if err != nil {
-					m.Log.Error("health snapshot failed", "err", err)
-					for key, state := range states {
-						state.Reading = unknown
-						states[key] = state
-					}
+	wg.Go(func() { m.watch(ctx, wg) })
+	return nil
+}
+
+type delivery struct {
+	key      string
+	opened   time.Time
+	resolved bool
+	err      error
+}
+
+func (m *Monitor) watch(ctx context.Context, wg *sync.WaitGroup) {
+	states := make(map[string]State)
+	deliveries := make(chan delivery)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case d := <-deliveries:
+			if d.err != nil {
+				m.report(d.err)
+			}
+			state := states[d.key]
+			state.Opened, state.Resolved, state.Sending = d.opened, d.resolved, false
+			states[d.key] = state
+		case <-ticker.C:
+			snapshot, err := m.snapshot(ctx)
+			if err != nil {
+				m.Log.Error("health snapshot failed", "err", err)
+				for key, state := range states {
+					state.Reading = unknown
+					states[key] = state
+				}
+				continue
+			}
+			now := m.Now()
+			for _, c := range Conditions(snapshot) {
+				state, action := Step(states[c.Key], c, now)
+				states[c.Key] = state
+				if action == "" {
 					continue
 				}
-				m.tick(ctx, states, Conditions(snapshot))
+				wg.Go(func() {
+					d := send(ctx, c, action, state, now)
+					select {
+					case deliveries <- d:
+					case <-ctx.Done():
+					}
+				})
 			}
 		}
-	})
-	return nil
-}
-
-func (m *Monitor) tick(ctx context.Context, states map[string]State, conditions []Condition) {
-	now := m.Now()
-	open := []string{}
-	for _, c := range conditions {
-		prev := states[c.Key]
-		next, action := Step(prev, c, now)
-		if err := send(ctx, c, action); err != nil {
-			m.report(fmt.Errorf("%s %s: %w", action, c.Key, err))
-			next = prev
+		open := []string{}
+		for key, state := range states {
+			if !state.Opened.IsZero() {
+				open = append(open, key)
+			}
 		}
-		states[c.Key] = next
-		if !next.Opened.IsZero() {
-			open = append(open, c.Key)
-		}
+		slices.Sort(open)
+		m.mu.Lock()
+		m.status.Open = open
+		m.mu.Unlock()
 	}
-	slices.Sort(open)
-	m.mu.Lock()
-	m.status.Open = open
-	m.mu.Unlock()
 }
 
-func send(ctx context.Context, c Condition, action Action) error {
+func send(ctx context.Context, c Condition, action Action, state State, now time.Time) delivery {
+	d := delivery{key: c.Key, opened: state.Opened, resolved: state.Resolved}
 	if action == resolve || action == remind {
 		if err := alerts.Resolve(ctx, c.Key, "Fleetinator: "+c.Key, "Closing "+c.Key); err != nil {
-			return err
+			d.err = fmt.Errorf("%s %s: %w", action, c.Key, err)
+			return d
 		}
+		d.opened, d.resolved = time.Time{}, action == resolve
 	}
 	if action == page || action == remind {
-		return alerts.Page(ctx, c.Key, "low", "Fleetinator: "+c.Message, c.Message+". Check fleetinator status --json.")
+		if err := alerts.Page(ctx, c.Key, "low", "Fleetinator: "+c.Message, c.Message+". Check fleetinator status --json."); err != nil {
+			d.err = fmt.Errorf("%s %s: %w", action, c.Key, err)
+			return d
+		}
+		d.opened, d.resolved = now, false
 	}
-	return nil
+	return d
 }

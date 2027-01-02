@@ -41,7 +41,7 @@ type slot struct {
 }
 
 type scaleSet struct {
-	polls                                  pollHealth
+	deafSince                              time.Time
 	scale                                  Scale
 	snapshot                               atomic.Pointer[Snapshot]
 	cfg                                    setConfig
@@ -120,7 +120,6 @@ func (m *Manager) Run(ctx context.Context) {
 			s.cancel = nil
 			if s.session == nil {
 				if result.err != nil {
-					s.finishPoll(false, true)
 					m.log.Warn("scale set open failed", "set", s.cfg.Name, "err", result.err)
 					continue
 				}
@@ -129,19 +128,18 @@ func (m *Manager) Run(ctx context.Context) {
 				break
 			}
 			if result.err != nil && !result.canceled {
-				s.finishPoll(false, true)
 				m.log.Warn("message poll failed", "set", s.cfg.Name, "err", githubError(result.err))
 				closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
 				m.closeSession(closeCtx, s)
 				done()
 				continue
 			}
-			if err := m.receive(ctx, result); err != nil {
-				s.finishPoll(false, true)
+			refreshed, err := m.receive(ctx, result)
+			if err != nil {
 				m.log.Warn("cannot process scale set observation", "set", s.cfg.Name, "err", err)
 				continue
 			}
-			s.finishPoll(result.canceled && result.msg == nil, false)
+			s.finishPoll(refreshed)
 			if result.msg != nil || !result.canceled {
 				s.outstanding = s.polling
 			}
@@ -169,28 +167,28 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
-func (m *Manager) receive(ctx context.Context, result pollResult) error {
+func (m *Manager) receive(ctx context.Context, result pollResult) (refreshed bool, err error) {
 	s, msg := result.set, result.msg
 	if msg == nil {
 		if result.canceled {
 			waiting, err := m.db.HasUnackedExits(ctx, s.id, result.begin)
 			if err != nil || !waiting {
-				return err
+				return false, err
 			}
 		}
 		set, err := m.github.GetRunnerScaleSetByID(ctx, s.id)
 		if err != nil {
-			return fmt.Errorf("cannot refresh scale set statistics: %s", githubError(err))
+			return false, fmt.Errorf("cannot refresh scale set statistics: %s", githubError(err))
 		}
 		if set == nil || set.Statistics == nil {
-			return errors.New("scale set statistics missing")
+			return false, errors.New("scale set statistics missing")
 		}
 		s.stats = set.Statistics
 		if !result.canceled && s.polling > 0 {
 			s.hint = false
 			m.cursor = (slices.Index(m.sets, s) + 1) % len(m.sets)
 		}
-		return m.db.AckExits(ctx, s.id, result.begin)
+		return true, m.db.AckExits(ctx, s.id, result.begin)
 	}
 	record := func(id int, name string, base gh.JobMessageBase, completed bool) error {
 		job := store.CIJob{WorkflowRunID: base.WorkflowRunID, Repository: base.OwnerName + "/" + base.RepositoryName, JobID: base.JobID, JobDisplayName: base.JobDisplayName, EventName: base.EventName}
@@ -198,16 +196,16 @@ func (m *Manager) receive(ctx context.Context, result pollResult) error {
 	}
 	for _, start := range msg.JobStartedMessages {
 		if err := record(start.RunnerID, start.RunnerName, start.JobMessageBase, false); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, end := range msg.JobCompletedMessages {
 		if err := record(end.RunnerID, end.RunnerName, end.JobMessageBase, true); err != nil {
-			return err
+			return false, err
 		}
 	}
 	s.stats = msg.Statistics
-	return nil
+	return true, nil
 }
 
 func (m *Manager) poll(ctx context.Context, wake bool) {
@@ -227,8 +225,8 @@ func (m *Manager) poll(ctx context.Context, wake bool) {
 		s.outstanding = max(s.outstanding, s.polling)
 		session, last, capacity := s.session, s.lastID, s.polling
 		begin := time.Now()
-		if s.polls.since.IsZero() {
-			s.polls.since = begin
+		if s.deafSince.IsZero() {
+			s.deafSince = begin
 			s.publish()
 		}
 		go func() {
@@ -254,6 +252,11 @@ func (m *Manager) inventory(rows []store.CIRunner) ([][]store.CIRunner, []demand
 	for i, s := range m.sets {
 		if s.session == nil {
 			demands[i] = demand{unknown: true, unopened: true}
+			for _, r := range rows {
+				if r.State == "running" && strings.EqualFold(r.ScaleSetName, s.cfg.Name) {
+					demands[i].running++
+				}
+			}
 			continue
 		}
 		for _, r := range rows {

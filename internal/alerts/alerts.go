@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
@@ -42,12 +43,27 @@ func post(ctx context.Context, service, endpoint string, payload any, result any
 	return nil
 }
 
+var undelivered sync.Map
+
 func Page(ctx context.Context, key, urgency, title, body string) error {
+	if _, ok := undelivered.Load(key); ok {
+		if err := resolveUndelivered(ctx, key, title); err != nil {
+			return err
+		}
+	}
 	return hark(ctx, key, urgency, title, body)
 }
 
 func Resolve(ctx context.Context, key, title, body string) error {
-	return hark(ctx, key, "", title, body)
+	if err := hark(ctx, key, "", title, body); err != nil {
+		return err
+	}
+	undelivered.Delete(key)
+	return nil
+}
+
+func resolveUndelivered(ctx context.Context, key, title string) error {
+	return Resolve(ctx, key, title, "No device received this page.")
 }
 
 func truncate(s string, limit int) string {
@@ -98,7 +114,8 @@ func hark(ctx context.Context, key, urgency, title, body string) error {
 	if accepted, resolve := reply.delivery(urgency != ""); !accepted {
 		err := fmt.Errorf("hark: %s was not delivered", key)
 		if resolve {
-			return errors.Join(err, Resolve(ctx, key, title, "No device received this page."))
+			undelivered.Store(key, nil)
+			return errors.Join(err, resolveUndelivered(ctx, key, title))
 		}
 		return err
 	}

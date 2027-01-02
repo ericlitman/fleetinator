@@ -18,29 +18,15 @@ type Snapshot struct {
 	Scale     Scale
 }
 
-type pollHealth struct {
-	since  time.Time
-	failed bool
-}
-
-func (p pollHealth) finish(canceled, failed bool) pollHealth {
-	if failed {
-		p.failed = true
-		return p
+func (s *scaleSet) finishPoll(refreshed bool) {
+	if refreshed {
+		s.deafSince = time.Time{}
+		s.publish()
 	}
-	if canceled && p.failed {
-		return p
-	}
-	return pollHealth{}
-}
-
-func (s *scaleSet) finishPoll(canceled, failed bool) {
-	s.polls = s.polls.finish(canceled, failed)
-	s.publish()
 }
 
 func (s *scaleSet) publish() {
-	s.snapshot.Store(&Snapshot{Name: s.cfg.Name, Request: s.cfg.request(s.id).Resources, DeafSince: s.polls.since, Scale: s.scale})
+	s.snapshot.Store(&Snapshot{Name: s.cfg.Name, Request: s.cfg.request(s.id).Resources, DeafSince: s.deafSince, Scale: s.scale})
 }
 
 func (m *Manager) Snapshots(now time.Time) []Snapshot {

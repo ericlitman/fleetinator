@@ -387,6 +387,7 @@ func TestServing(t *testing.T) {
 		{"impossible", func(h *Host) { h.Config.TotalCPUCores = 2 }, false},
 		{"missing slot", func(h *Host) { h.Config.CISlots = nil }, false},
 		{"missing simulator", func(h *Host) { h.Report.Simlock = nil }, false},
+		{"zero simulator capacity", func(h *Host) { h.Report.Simlock.MaxRunning = 0 }, false},
 		{"missing CPU and memory telemetry", func(h *Host) {
 			h.Report.CPUUsedPercent = nil
 			h.Report.MemAvailRatio = nil

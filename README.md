@@ -36,10 +36,10 @@ The server checks health every five seconds. Supply `HARK_INFRA_WEBHOOK_URL`, `H
 
 | Hark key | Condition |
 | --- | --- |
-| `fleetinator:pool-empty:<kind>` | No always-on host can serve a configured CI or Unfret pool. Busy hosts still count. |
+| `fleetinator:pool-empty:<kind>` | No always-on host can serve one of the scale sets or Unfret requests in the pool. Busy hosts still count. |
 | `fleetinator:agent-silent:<host>` | An always-on agent has no fresh report. |
 | `fleetinator:scaleset-deaf:<set>` | Five minutes have passed without a successful poll since opening or polling began. |
-| `fleetinator:disk-low:<host>` | A fresh report from an always-on host shows a volume below 40 GiB. Missing disk data pauses recovery. |
+| `fleetinator:disk-low:<host>` | A fresh report from an always-on host shows a volume below 40 GiB. A missing disk report or low volume pauses recovery. |
 
 The infrastructure route gets a low-urgency page after one continuous minute of trouble and a reminder after four hours open. Five continuous healthy minutes resolve the key, including after a server restart.
 

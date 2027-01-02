@@ -343,6 +343,8 @@ func unhealthyReason(req ResourceVector, h Host) string {
 			return "simlock error: " + rep.SimlockError
 		case rep.Simlock == nil:
 			return "simlock telemetry missing"
+		case rep.Simlock.MaxRunning <= 0:
+			return "simlock maxRunning is zero"
 		}
 	}
 	if len(rep.Disks) == 0 {
