@@ -10,14 +10,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ericlitman/fleetinator/internal/allocator"
+	"github.com/ericlitman/fleetinator/internal/scorer"
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
+	workflowMu     sync.RWMutex
+	workflowLeases map[string]scorer.WorkflowLease
 	db             *sql.DB
 	ro             *sql.DB
 	unfilledProbes atomic.Pointer[[]allocator.Request]
@@ -201,7 +205,7 @@ func openDB(ctx context.Context, path string, create bool) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	st := &Store{db: db}
+	st := &Store{db: db, workflowLeases: make(map[string]scorer.WorkflowLease)}
 	if create {
 		err = st.initialize(ctx)
 	} else {

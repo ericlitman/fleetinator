@@ -22,18 +22,19 @@ const (
 )
 
 type ResourceVector struct {
-	WorkloadKind         string   `json:"workloadKind"`
-	CPUCores             float64  `json:"cpuCores"`
-	MemGB                float64  `json:"memGb"`
-	SlotKind             string   `json:"slotKind,omitempty"`
-	SimUser              string   `json:"simUser,omitempty"`
-	NeedsSimulator       bool     `json:"needsSimulator,omitempty"`
-	RequiredCapabilities []string `json:"requiredCapabilities,omitempty"`
-	RequiredVolume       string   `json:"requiredVolume,omitempty"`
-	OS                   string   `json:"os,omitempty"`
-	AllowLaptop          bool     `json:"allowLaptop,omitempty"`
-	Overflow             string   `json:"overflow,omitempty"`
-	RetainedHost         string   `json:"retainedHost,omitempty"`
+	T3                   *T3Requirements `json:"t3,omitempty"`
+	WorkloadKind         string          `json:"workloadKind"`
+	CPUCores             float64         `json:"cpuCores"`
+	MemGB                float64         `json:"memGb"`
+	SlotKind             string          `json:"slotKind,omitempty"`
+	SimUser              string          `json:"simUser,omitempty"`
+	NeedsSimulator       bool            `json:"needsSimulator,omitempty"`
+	RequiredCapabilities []string        `json:"requiredCapabilities,omitempty"`
+	RequiredVolume       string          `json:"requiredVolume,omitempty"`
+	OS                   string          `json:"os,omitempty"`
+	AllowLaptop          bool            `json:"allowLaptop,omitempty"`
+	Overflow             string          `json:"overflow,omitempty"`
+	RetainedHost         string          `json:"retainedHost,omitempty"`
 }
 
 func (r ResourceVector) Validate() error {
@@ -70,14 +71,20 @@ type Allocation struct {
 }
 
 type Host struct {
-	Config         registry.HostConfig
-	Freshness      telemetry.Freshness
-	InStartupGrace bool
-	Report         *telemetry.HostReport
-	ReceivedAt     time.Time
-	Drained        bool
-	Held           bool
-	Allocations    []Allocation
+	Shhwitch            *telemetry.ShhwitchHostHealth
+	ControllerT3        *telemetry.T3Report
+	ControllerFreshness telemetry.Freshness
+	ControllerSampledAt time.Time
+	ControllerHost      string
+	Now                 time.Time
+	Config              registry.HostConfig
+	Freshness           telemetry.Freshness
+	InStartupGrace      bool
+	Report              *telemetry.HostReport
+	ReceivedAt          time.Time
+	Drained             bool
+	Held                bool
+	Allocations         []Allocation
 }
 
 type Outcome string
@@ -106,13 +113,14 @@ const (
 )
 
 type Candidate struct {
-	Host      string          `json:"host"`
-	Status    CandidateStatus `json:"status"`
-	Reason    string          `json:"reason,omitempty"`
-	Tier      int             `json:"tier,omitempty"`
-	Headroom  float64         `json:"headroom,omitempty"`
-	Score     float64         `json:"score,omitempty"`
-	SlotIndex int             `json:"slotIndex,omitempty"`
+	queueRetained bool
+	Host          string          `json:"host"`
+	Status        CandidateStatus `json:"status"`
+	Reason        string          `json:"reason,omitempty"`
+	Tier          int             `json:"tier,omitempty"`
+	Headroom      float64         `json:"headroom,omitempty"`
+	Score         float64         `json:"score,omitempty"`
+	SlotIndex     int             `json:"slotIndex,omitempty"`
 }
 
 type Decision struct {
@@ -165,7 +173,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 	case len(d.Candidates) > 0 && d.Candidates[0].Status == StatusEligible:
 		best := d.Candidates[0]
 		d.Outcome, d.Host, d.SlotIndex, d.Score = OutcomePlaced, best.Host, best.SlotIndex, best.Score
-	case awaitingFirstReport, req.RetainedHost != "" && d.Candidates[0].Status == StatusHeld:
+	case awaitingFirstReport, req.RetainedHost != "" && (d.Candidates[0].Status == StatusHeld || d.Candidates[0].Status == StatusFull || d.Candidates[0].queueRetained):
 		d.Outcome, d.Reason = OutcomeQueued, reasons(d.Candidates)
 	case req.RetainedHost != "":
 		d.Outcome, d.Reason = OutcomeRetainedHostUnreachable, reasons(d.Candidates)
@@ -207,6 +215,18 @@ func evaluate(req ResourceVector, h Host) Candidate {
 	}
 	if reason := unhealthyReason(req, h); reason != "" {
 		c.Status, c.Reason = StatusUnavailable, reason
+		c.queueRetained = h.Freshness == telemetry.FreshnessStale
+		return c
+	}
+	if req.T3 != nil {
+		_, c.Status, c.Reason = ResolveT3Target(req, h)
+		if c.Status != StatusEligible {
+			c.queueRetained = c.Status == StatusUnavailable
+			return c
+		}
+	}
+	if reason := loadReason(req, h); reason != "" {
+		c.Status, c.Reason, c.queueRetained = StatusUnavailable, reason, true
 		return c
 	}
 	slotIndex, reason := freeSlot(req, h)
@@ -246,6 +266,11 @@ func impossibleReason(req ResourceVector, h Host) string {
 	cfg := h.Config
 	if cfg.Weight <= 0 {
 		return "weight is 0"
+	}
+	if req.T3 != nil {
+		if reason := t3ImpossibleReason(*req.T3, h); reason != "" {
+			return reason
+		}
 	}
 	for _, capability := range req.RequiredCapabilities {
 		if !hasCapability(cfg, capability) {
@@ -289,20 +314,6 @@ func unhealthyReason(req ResourceVector, h Host) string {
 		return "CI supervision is disabled"
 	case h.Config.OS == "linux" && rep.DockerError != "" && slices.Contains(req.RequiredCapabilities, "containers"):
 		return "docker error: " + rep.DockerError
-	case h.Drained:
-		return "host is drained"
-	case slices.ContainsFunc(h.Allocations, func(a Allocation) bool { return a.Unknown }):
-		return "host has work in unknown state"
-	case rep.CPUUsedPercent == nil:
-		return "cpu telemetry missing"
-	case *rep.CPUUsedPercent >= maxCPUPercent:
-		return fmt.Sprintf("cpu %.1f%% >= %d%%", *rep.CPUUsedPercent, maxCPUPercent)
-	case rep.MemAvailRatio == nil || rep.MemAvailGB == nil:
-		return "memory telemetry missing"
-	case *rep.MemAvailRatio <= minMemAvailRatio:
-		return fmt.Sprintf("memory available ratio %.3f <= %.2f", *rep.MemAvailRatio, minMemAvailRatio)
-	case rep.Pressure != nil && rep.Pressure.Level == telemetry.PressureSevere:
-		return "severe OS pressure"
 	case req.SlotKind != "" && rep.BootID == "":
 		return "boot ID telemetry missing"
 	}
@@ -327,19 +338,37 @@ func unhealthyReason(req ResourceVector, h Host) string {
 			return fmt.Sprintf("simulators full (%d running + %d reserved + %d leased of %d)", rep.Simlock.Running, rep.Simlock.Reserved, leased, rep.Simlock.MaxRunning)
 		}
 	}
-	return diskReason(req, h)
+	if len(rep.Disks) == 0 {
+		return "disk telemetry missing"
+	}
+	if req.RequiredVolume != "" && !slices.ContainsFunc(rep.Disks, isVolume(req.RequiredVolume)) {
+		return fmt.Sprintf("volume %q not mounted", req.RequiredVolume)
+	}
+	return ""
 }
 
-func diskReason(req ResourceVector, h Host) string {
+func loadReason(req ResourceVector, h Host) string {
+	rep := h.Report
+	switch {
+	case h.Drained:
+		return "host is drained"
+	case slices.ContainsFunc(h.Allocations, func(a Allocation) bool { return a.Unknown }):
+		return "host has work in unknown state"
+	case rep.CPUUsedPercent == nil:
+		return "cpu telemetry missing"
+	case *rep.CPUUsedPercent >= maxCPUPercent:
+		return fmt.Sprintf("cpu %.1f%% >= %d%%", *rep.CPUUsedPercent, maxCPUPercent)
+	case rep.MemAvailRatio == nil || rep.MemAvailGB == nil:
+		return "memory telemetry missing"
+	case *rep.MemAvailRatio <= minMemAvailRatio:
+		return fmt.Sprintf("memory available ratio %.3f <= %.2f", *rep.MemAvailRatio, minMemAvailRatio)
+	case rep.Pressure != nil && rep.Pressure.Level == telemetry.PressureSevere:
+		return "severe OS pressure"
+	}
+
 	floor := defaultDiskFloorGB
 	if h.Config.HeavyRunMinFreeGB != nil && *h.Config.HeavyRunMinFreeGB > floor {
 		floor = *h.Config.HeavyRunMinFreeGB
-	}
-	if len(h.Report.Disks) == 0 {
-		return "disk telemetry missing"
-	}
-	if req.RequiredVolume != "" && !slices.ContainsFunc(h.Report.Disks, isVolume(req.RequiredVolume)) {
-		return fmt.Sprintf("volume %q not mounted", req.RequiredVolume)
 	}
 	for _, d := range h.Report.Disks {
 		if (req.RequiredVolume == "" || d.Path == req.RequiredVolume) && d.FreeGB < float64(floor) {
@@ -440,7 +469,8 @@ func effectiveCPU(h Host) float64 {
 			reflectedCPU += a.CPUCores
 		}
 	}
-	_, unleased := HeavyHolders(h.Report, h.Allocations)
+	reserving := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return a.CPUCores <= 0 })
+	_, unleased := HeavyHolders(h.Report, reserving)
 	unleasedCPU := float64(unleased) * total / float64(h.Config.HeavyRunSlots)
 	externalCPU := max(0, *h.Report.CPUUsedPercent/100*total-reflectedCPU)
 	return leasedCPU + max(externalCPU, unleasedCPU)

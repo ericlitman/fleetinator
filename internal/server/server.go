@@ -105,6 +105,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/telemetry/{host}", s.handleTelemetry)
 	mux.HandleFunc("POST /v1/reservations", s.operator(s.handleReserve))
 	mux.HandleFunc("GET /v1/reservations/{id}", s.operator(s.handleReservation))
+	mux.HandleFunc("POST /v1/assignments/batch", s.operator(s.handleBatch))
 	mux.HandleFunc("POST /v1/assignments/{id}/heartbeat", s.operator(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/assignments/{id}/release", s.operator(s.handleRelease))
 	mux.HandleFunc("POST /v1/pick", s.operator(s.handlePick))
@@ -199,6 +200,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shh := s.cache.Shhwitch()
+	leases := s.store.WorkflowLeases()
 	hosts := make([]HostStatus, 0, len(s.reg.Hosts))
 	for _, cfg := range s.reg.Hosts {
 		occupied := occupancy[cfg.Host]
@@ -218,6 +220,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			ts := rec.ReceivedAt.UTC()
 			hs.Freshness = fresh
 			hs.ReceivedAt = &ts
+			scorer.AttributeWorkflowHolders(&rep, leases)
 			hs.Telemetry = &rep
 			hs.LeasedHeavySlots, hs.UnleasedHeavySlots = scorer.HeavyHolders(&rep, occupied.Allocations)
 			hs.Pressure, hs.Simlock = rep.Pressure, rep.Simlock
@@ -291,7 +294,16 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		}
 		s.ci.Wake()
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "host": host})
+	checks, err := s.controllerChecks(r.Context(), report)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	response := map[string]any{"accepted": true, "host": host}
+	if len(checks) > 0 {
+		response["runChecks"] = checks
+	}
+	writeJSON(w, http.StatusAccepted, response)
 }
 
 func (s *Server) RunHTTP(ctx context.Context, addr string) error {

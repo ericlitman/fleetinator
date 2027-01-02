@@ -216,20 +216,13 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() 
 		return Reservation{}, false, err
 	}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		var id, stored string
-		err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM reservations WHERE idempotency_key = ?`, req.IdempotencyKey).Scan(&id, &stored)
-		switch {
-		case err == nil && stored != string(canonical):
-			return fmt.Errorf("%w: idempotencyKey was already used with a different request", ErrConflict)
-		case err == nil:
-			res, err = loadReservation(ctx, tx, id)
-			return err
-		case !errors.Is(err, sql.ErrNoRows):
+		id, inserted, err := ensureReservation(ctx, tx, req, canonical, now().UnixNano())
+		if err != nil {
 			return err
 		}
-		id, created = newID("rsv"), true
-		createdAt := now().UnixNano()
-		if err := insertReservation(ctx, tx, id, req, canonical, createdAt); err != nil {
+		created = inserted
+		if !created {
+			res, err = loadReservation(ctx, tx, id)
 			return err
 		}
 		if err := s.dispatch(ctx, tx, now, fleet, agingRate); err != nil {
@@ -242,6 +235,20 @@ func (s *Store) Reserve(ctx context.Context, req ReservationRequest, now func() 
 		return Reservation{}, false, err
 	}
 	return res, created, nil
+}
+
+func ensureReservation(ctx context.Context, tx *sql.Tx, req ReservationRequest, canonical []byte, createdAt int64) (string, bool, error) {
+	var id, stored string
+	err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM reservations WHERE idempotency_key = ?`, req.IdempotencyKey).Scan(&id, &stored)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		id = newID("rsv")
+		return id, true, insertReservation(ctx, tx, id, req, canonical, createdAt)
+	case err == nil && stored != string(canonical):
+		return "", false, fmt.Errorf("%w: idempotencyKey was already used with a different request", ErrConflict)
+	default:
+		return id, false, err
+	}
 }
 
 func insertReservation(ctx context.Context, tx *sql.Tx, id string, req ReservationRequest, canonical []byte, createdAt int64) error {
@@ -623,7 +630,7 @@ func (s *Store) Heartbeat(ctx context.Context, assignmentID string, now time.Tim
 
 // ReleaseAssignment releases a workerless assignment. A worker-backed assignment keeps its slot and its worker starts draining, unless the assignment is unknown.
 func (s *Store) ReleaseAssignment(ctx context.Context, assignmentID string, now time.Time) (Reservation, error) {
-	return s.updateAssignment(ctx, assignmentID, func(tx *sql.Tx, a assignment) error {
+	res, err := s.updateAssignment(ctx, assignmentID, func(tx *sql.Tx, a assignment) error {
 		if a.state != StateActive && a.state != StateUnknown {
 			return nil
 		}
@@ -637,6 +644,12 @@ func (s *Store) ReleaseAssignment(ctx context.Context, assignmentID string, now 
 		}
 		return setReleased(ctx, tx, a.reservationID, now)
 	})
+	if err == nil && res.State == StateReleased {
+		s.workflowMu.Lock()
+		delete(s.workflowLeases, res.LeaseID)
+		s.workflowMu.Unlock()
+	}
+	return res, err
 }
 
 func setReleased(ctx context.Context, tx *sql.Tx, reservationID string, now time.Time) error {
@@ -665,7 +678,11 @@ func releaseWorker(ctx context.Context, tx *sql.Tx, workerID string, final Worke
 		ELSE 'exited' END WHERE worker_id = ?2`, now.UnixNano(), workerID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO placement_decisions
+	return recordRelease(ctx, tx, reservationID, reason, now)
+}
+
+func recordRelease(ctx context.Context, tx *sql.Tx, reservationID, reason string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO placement_decisions
 		(reservation_id, workload_kind, selected_host, outcome, effective_priority, score, candidates_json, reason, created_at)
 		SELECT id, workload_kind, host, ?, base_priority, 0, '[]', ?, ? FROM reservations WHERE id = ?`,
 		outcomeReleased, reason, now.UnixNano(), reservationID)
