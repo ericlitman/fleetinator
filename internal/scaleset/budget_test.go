@@ -111,6 +111,9 @@ func TestBudgetHosts(t *testing.T) {
 		wantOrdinary string
 	}{
 		{"assignment and idle probe before higher priority work", []scorer.Host{budgetHost("a", 8, 4)}, []demand{{assigned: 1}, {}}, []float64{2, 3}, scorer.ResourceVector{MemGB: 6}, []string{"a", "a"}, ""},
+		{"last idle probe yields to overflow", []scorer.Host{budgetHost("a", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 1, Overflow: "cloud"}, []string{""}, "a"},
+		{"last idle probe yields to retained host", []scorer.Host{budgetHost("a", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8, RetainedHost: "a"}, []string{""}, "a"},
+		{"idle offer relocates in one pass", []scorer.Host{budgetHost("a", 8, 1), budgetHost("b", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 1, Overflow: "cloud"}, []string{"b"}, "a"},
 		{"idle probe leaves the only host of ordinary work", []scorer.Host{budgetHost("a", 8, 4), budgetHost("b", 4, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8}, []string{"b"}, "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

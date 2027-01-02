@@ -186,9 +186,17 @@ A job can act as root on its host, because runner accounts belong to the `docker
 
 Workflows select the runners with `runs-on` and one of the labels. Containers must pass `--cgroup-parent=ci-runners.slice` to stay inside the CI limits. `CI_SLOT_NAME` names the slot, which keeps its home directory between jobs. Each job has its own empty `/tmp`. Docker containers mount paths from the host's `/tmp` instead, so mount files from `$RUNNER_TEMP`.
 
-After accounting for assigned and queued CI jobs, the server reserves one available slot for each idle scale set with an open session. Sets take turns when slots are scarce. Ordinary reservations take priority over extra offers and offers for sets that already have work.
+After accounting for assigned and queued CI jobs, the server reserves one available slot for each idle scale set with an open session. Sets take turns when slots are scarce. A cloud-overflow or retained-host reservation can displace an idle offer once the lower advertised capacity takes effect. Ordinary reservations take priority over extra offers and offers for sets that already have work.
 
 With `--webhook-listen`, the server also accepts signed `workflow_job` webhooks at `/fleetinator/github/webhook`, which give matching sets first turn and share any remaining slots among them. Set the secret in `FLEETINATOR_GH_WEBHOOK_SECRET`.
+
+## Run Unfret Linux sandboxes
+
+On a drained x86_64 CI host with Docker, jq, zstd, e2fsprogs and util-linux, run `sudo ops/linux/setup-unfret.sh "$USER"`. The script installs gVisor 20261221.0 and restarts Docker when its configuration changes. The agent needs Docker access and passwordless `sudo -n` for mount, umount and install. Load the runner image locally as `unfret-linux:<rev>` for template `unfret-linux@<rev>`. The agent never pulls runner images.
+
+Keep the CI listener and `agentUrl` above. Add `runsc` to the host's `capabilities` and set `ciSlots.unfret-linux` to `capacityUnits` (4 on bee101, 3 on each bee10-32gb host). Restart the agent and server. Check `runscReady` in `/v1/status` before undraining. The startup canary uses the local Alpine image.
+
+Use the operator bearer token for `/v1/instances` and the same token as `X-Agent37-Key` for `/v1/instances/{id}/preview/`. Sandboxes start with egress denied. An allowlist enables HTTPS CONNECT through the runner's loopback proxy. Restoring `deny-all` closes existing tunnels. A create response with `status: "overflow"` directs the caller to Agent37.
 
 ## Back up and restore
 

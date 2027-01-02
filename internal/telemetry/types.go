@@ -22,7 +22,15 @@ type WorkerReport struct {
 	State        string `json:"state"`
 }
 
+type SandboxReport struct {
+	WorkerIdentity
+	ID string `json:"id"`
+}
+
 type HostReport struct {
+	RunscReady       bool              `json:"runscReady"`
+	RunscError       string            `json:"runscError,omitempty"`
+	Sandboxes        []SandboxReport   `json:"sandboxes,omitempty"`
 	CISupervised     bool              `json:"ciSupervised,omitempty"`
 	Workers          []WorkerReport    `json:"workers,omitempty"`
 	DockerError      string            `json:"dockerError,omitempty"`

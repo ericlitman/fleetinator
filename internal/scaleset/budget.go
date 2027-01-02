@@ -101,10 +101,12 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 	}
 	target := make([]int, len(sets))
 	next := m.cursor
-	var ci, waitingOrdinary []allocator.Request
+	var ci, yielded, waitingOrdinary []allocator.Request
 	for _, r := range pending {
 		if _, ok := queued[r.ID]; ok {
 			ci = append(ci, r)
+		} else if r.Resources.Yields() {
+			yielded = append(yielded, r)
 		} else {
 			waitingOrdinary = append(waitingOrdinary, r)
 		}
@@ -200,6 +202,8 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			}
 		}
 	}
+	first, hosts := allocator.Plan(yielded, hosts, now, m.agingRate)
+	p.Queue = append(p.Queue, first...)
 	probes(true)
 	queue, hosts := allocator.Plan(waitingOrdinary, hosts, now, m.agingRate)
 	p.Queue = append(p.Queue, queue...)

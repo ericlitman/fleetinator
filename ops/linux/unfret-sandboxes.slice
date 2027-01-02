@@ -1,0 +1,7 @@
+[Unit]
+Description=Unfret Linux sandboxes
+
+[Slice]
+CPUQuota=1600%
+MemoryMax=80%
+TasksMax=15%

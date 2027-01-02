@@ -67,7 +67,12 @@ type Allocation struct {
 	GrantedAt      time.Time
 	// PendingSample marks an allocation granted no earlier than the server received the host's report, so the report does not show its use.
 	PendingSample bool
+	// Offered marks an unlaunched CI offer.
+	Offered bool
 }
+
+// Yields reports whether idle CI offers give way to the request: it cannot wait for capacity.
+func (r ResourceVector) Yields() bool { return r.Overflow == OverflowCloud || r.RetainedHost != "" }
 
 type Host struct {
 	Config         registry.HostConfig
@@ -285,6 +290,8 @@ func unhealthyReason(req ResourceVector, h Host) string {
 	}
 	rep := h.Report
 	switch {
+	case slices.Contains(req.RequiredCapabilities, "runsc") && (!rep.RunscReady || rep.RunscError != ""):
+		return "runsc is not ready"
 	case slices.Contains(req.RequiredCapabilities, "fleetinator-ci") && !rep.CISupervised:
 		return "CI supervision is disabled"
 	case h.Config.OS == "linux" && rep.DockerError != "" && slices.Contains(req.RequiredCapabilities, "containers"):

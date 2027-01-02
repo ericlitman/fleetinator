@@ -100,6 +100,7 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.instanceRoutes(mux)
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/status", s.operator(s.handleStatus))
 	mux.HandleFunc("POST /v1/telemetry/{host}", s.handleTelemetry)
@@ -283,6 +284,12 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 	if released > 0 {
 		s.cfg.Logger.Warn("released workers from before a host reboot", "host", host, "count", released)
+	}
+	if len(report.Sandboxes) > 0 {
+		if err := s.observeSandboxes(r.Context(), *report); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
 	}
 	if s.ci != nil {
 		if err := s.store.ObserveCI(r.Context(), *report, s.cfg.Now()); err != nil {

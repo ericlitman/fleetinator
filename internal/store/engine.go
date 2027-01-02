@@ -57,10 +57,13 @@ const (
 )
 
 type ReservationRequest struct {
-	IdempotencyKey string    `json:"idempotencyKey"`
-	BasePriority   int       `json:"basePriority"`
-	Lifecycle      Lifecycle `json:"lifecycle,omitempty"`
-	WorktreePath   string    `json:"worktreePath,omitempty"`
+	Template       string                     `json:"template,omitempty"`
+	DiskGB         int                        `json:"diskGb,omitempty"`
+	Metadata       map[string]json.RawMessage `json:"metadata,omitempty"`
+	IdempotencyKey string                     `json:"idempotencyKey"`
+	BasePriority   int                        `json:"basePriority"`
+	Lifecycle      Lifecycle                  `json:"lifecycle,omitempty"`
+	WorktreePath   string                     `json:"worktreePath,omitempty"`
 	scorer.ResourceVector
 }
 
@@ -343,6 +346,7 @@ func (s *Store) planPending(requests []allocator.Request, pending map[string]pen
 		}
 		h := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == best.Host })
 		allocator.Allocate(&hosts[h], probe.Resources, best.SlotIndex, now)
+		hosts[h].Allocations[len(hosts[h].Allocations)-1].Offered = true
 	}
 	queue, hosts := allocator.Plan(ordinary, hosts, now, agingRate)
 	return append(plan, queue...), hosts
@@ -367,13 +371,33 @@ func (s *Store) dispatch(ctx context.Context, tx *sql.Tx, now func() time.Time, 
 		}
 	}
 	grantedAt := now()
-	plan, _ := s.planPending(requests, pending, hosts, grantedAt, agingRate)
+	plan, left := s.planPending(requests, pending, hosts, grantedAt, agingRate)
+	awaitOffers(plan, left, grantedAt)
 	for _, p := range plan {
 		if err := persist(ctx, tx, p, pending[p.Request.ID].lifecycle, bootIDs[p.Decision.Host], grantedAt); err != nil {
 			return fmt.Errorf("persist decision for %s: %w", p.Request.ID, err)
 		}
 	}
 	return nil
+}
+
+func awaitOffers(plan []allocator.Placement, hosts []scorer.Host, now time.Time) {
+	hosts = slices.Clone(hosts)
+	for i := range hosts {
+		hosts[i].Allocations = slices.DeleteFunc(slices.Clone(hosts[i].Allocations), func(a scorer.Allocation) bool { return a.Offered })
+	}
+	for i, p := range plan {
+		if !p.Request.Resources.Yields() || p.Decision.Outcome == scorer.OutcomePlaced {
+			continue
+		}
+		d := scorer.Pick(p.Request.Resources, hosts)
+		if d.Outcome != scorer.OutcomePlaced {
+			continue
+		}
+		h := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == d.Host })
+		allocator.Allocate(&hosts[h], p.Request.Resources, d.SlotIndex, now)
+		plan[i].Decision.Outcome, plan[i].Decision.Reason = scorer.OutcomeQueued, "waits for an idle CI offer on "+d.Host
+	}
 }
 
 func persist(ctx context.Context, tx *sql.Tx, p allocator.Placement, lifecycle Lifecycle, bootID string, now time.Time) error {
@@ -494,11 +518,11 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	}
 	allocations, err := queryAll(ctx, q, func(rows *sql.Rows) (a hostAllocation, err error) {
 		var grantedAt int64
-		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt, &a.PendingSample)
+		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt, &a.PendingSample, &a.Offered)
 		a.GrantedAt = fromNanos(grantedAt)
 		return a, err
 	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at,
-		COALESCE(c.state IN ('offered','issuing','starting'), 0)
+		COALESCE(c.state IN ('offered','issuing','starting'), 0), COALESCE(c.state = 'offered', 0)
 		FROM reservations r JOIN assignments a ON a.reservation_id = r.id
 		LEFT JOIN ci_runners c ON c.worker_id = r.worker_id
 		WHERE r.state IN ('granted', 'active', 'unknown')`)

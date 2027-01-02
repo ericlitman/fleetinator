@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ericlitman/fleetinator/internal/allocator"
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -152,5 +153,40 @@ func TestPriorityIsBounded(t *testing.T) {
 		if _, err := req.Normalize(); (err == nil) != ok {
 			t.Errorf("priority %d: expected ok=%v, got %v", priority, ok, err)
 		}
+	}
+}
+
+func TestAwaitOffers(t *testing.T) {
+	for _, tc := range []struct {
+		name, retained string
+		offered        bool
+		want           scorer.Outcome
+	}{
+		{"last advertised unit", "", true, scorer.OutcomeQueued},
+		{"retained host", "linux-1", true, scorer.OutcomeQueued},
+		{"busy fleet", "", false, scorer.OutcomeOverflowCloud},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hosts := testFleet("boot")()[:1]
+			hosts[0].Allocations = []scorer.Allocation{{SlotKind: "ci-linux", CPUCores: 1, Offered: tc.offered}}
+			req := scorer.ResourceVector{CPUCores: 16, Overflow: "cloud", RetainedHost: tc.retained}
+			if tc.retained != "" {
+				req.Overflow = ""
+			}
+			pick := func() scorer.Outcome {
+				plan, left := allocator.Plan([]allocator.Request{{Resources: req}}, hosts, testNow, testAgingRate)
+				awaitOffers(plan, left, testNow)
+				return plan[0].Decision.Outcome
+			}
+			if got := pick(); got != tc.want {
+				t.Fatalf("before lower poll: %s, want %s", got, tc.want)
+			}
+			if tc.offered {
+				hosts[0].Allocations = nil
+				if got := pick(); got != scorer.OutcomePlaced {
+					t.Fatalf("after lower poll: %s", got)
+				}
+			}
+		})
 	}
 }
