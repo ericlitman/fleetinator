@@ -36,6 +36,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | --- | --- |
 | `POST /v1/reservations` | Places, queues, overflows or rejects a request |
 | `GET /v1/reservations/{id}` | Returns the current reservation |
+| `POST /v1/reservations/{id}/release` | Cancels a pending reservation or releases its assignment. Repeating the request is safe |
 | `POST /v1/assignments/batch` | Places T3 deliveries in one dispatch pass and returns one outcome per delivery in request order |
 | `POST /v1/assignments/{id}/heartbeat` | Keeps a `heartbeat` assignment active |
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
@@ -53,9 +54,12 @@ A reservation request looks like this:
 
 - `os` defaults to `any`. The scheduler tries always-on Linux hosts first, then always-on Macs. With `overflow: "cloud"`, it overflows instead of using a Mac. Set `os` to `linux` or `darwin` to require that OS.
 - Laptops come last and require `allowLaptop: true`. A `retainedHost` pins the request to that host regardless of tier.
+- `excludeHosts` lists host names to skip. A Mac review that excludes every eligible host returns `rejected`.
 - `basePriority` is `1` (highest) to `5`. A queued request gains `--aging-rate` levels per second, one level per minute by default.
 - `idempotencyKey` returns the stored reservation on every replay, including `failed` and `overflowed` ones. Reusing a key with a different request returns HTTP `409`. Use a new key to try a failed request again.
-- `lifecycle` decides what silence does. A request with `slotKind` is `worker-backed`; it becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. Until then, `release` returns HTTP `409`. A request without `slotKind` is `heartbeat` (the default), which becomes `unknown` after 60 seconds without a heartbeat, or `t3-run-verified`, which never expires.
+- A request with `slotKind` defaults to `worker-backed`. It becomes `unknown` when its host stops reporting, and only `confirm-exit`, a host reboot or `force-release` frees its slot. Until then, `release` returns HTTP `409`.
+- A request without `slotKind` defaults to `heartbeat`, which becomes `unknown` after 60 seconds without a heartbeat. It can also use `t3-run-verified`, which never expires.
+- An `unfret-mac` slot requires a free heavy-run-turn slot and also accepts `lifecycle: "heartbeat"`. After expiry, a fresh, successful heavy-slot probe sampled after the deadline frees the lease if no `unfret-mac-worker` holds a slot.
 - A host with `unknown` work keeps that capacity reserved and takes no new placements.
 
 A batch identifies each delivery by repository, lineage and generation. Replay a queued delivery with the same batch and delivery keys to retrieve its assignment. A retained delivery waits for load to fall on its pinned host. A missing checkout, provider or full-access link fails that delivery independently. Release the assignment when the delivery returns normally. After cancellation, the controller agent checks the delivery and its descendants before freeing capacity.

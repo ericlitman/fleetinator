@@ -55,7 +55,7 @@ func (s *Server) fleet() []scorer.Host {
 // Reconcile moves silent work to unknown once the startup grace window has passed, then places pending reservations.
 func (s *Server) Reconcile(ctx context.Context) error {
 	if !s.inStartupGrace() {
-		if err := s.store.MarkSilent(ctx, s.cfg.Now(), s.hostLastSeen); err != nil {
+		if err := s.store.MarkSilent(ctx, s.cfg.Now(), s.cache); err != nil {
 			return fmt.Errorf("mark silent work: %w", err)
 		}
 	}
@@ -64,11 +64,6 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		s.ci.Wake()
 	}
 	return err
-}
-
-func (s *Server) hostLastSeen(host string) (time.Time, bool) {
-	rec, freshness := s.cache.Get(host)
-	return rec.ReceivedAt, freshness == telemetry.FreshnessSilent || freshness == telemetry.FreshnessMissing
 }
 
 func (s *Server) reconcile(ctx context.Context) {
@@ -131,6 +126,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	res, err := s.store.ReleaseAssignment(r.Context(), r.PathValue("id"), s.cfg.Now())
+	s.writeFreed(w, r, res, err)
+}
+
+func (s *Server) handleReleaseReservation(w http.ResponseWriter, r *http.Request) {
+	res, err := s.store.ReleaseReservation(r.Context(), r.PathValue("id"), s.cfg.Now())
 	s.writeFreed(w, r, res, err)
 }
 
