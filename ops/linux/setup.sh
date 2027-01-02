@@ -41,6 +41,7 @@ for k in $(seq "$slots"); do
     install -d -m 0700 -o "$user" -g "$user" "$slot/home"
     tar -xzf "$work/runner.tar.gz" -C "$slot/runner"
     chown -R "$user:$user" "$slot/runner"
+    printf '%s\n' "$version" > "$slot/runner/.fleetinator-version"
     for action in start stop; do
         echo "$agent ALL=(root) NOPASSWD: /usr/bin/systemctl $action --no-block $unit"
     done >> "$work/sudoers"

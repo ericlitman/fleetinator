@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -20,9 +22,12 @@ import (
 	"unicode"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
+	"github.com/ericlitman/fleetinator/internal/runnerupdate"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/server"
 	"github.com/ericlitman/fleetinator/internal/store"
+
+	"golang.org/x/sys/unix"
 )
 
 type operatorClient struct {
@@ -122,6 +127,41 @@ func parseWithTarget(fs *flag.FlagSet, target string, args []string, stderr io.W
 		return "", false, fmt.Errorf("%s requires <%s> before its flags", fs.Name(), target)
 	}
 	return value, false, nil
+}
+
+func (c operatorClient) Status(ctx context.Context) (server.StatusResponse, error) {
+	var status server.StatusResponse
+	data, err := c.get(ctx, nil, "status")
+	if err == nil {
+		err = json.Unmarshal(data, &status)
+	}
+	return status, err
+}
+
+func (c operatorClient) SetDrained(ctx context.Context, host string, drained bool) error {
+	action := "undrain"
+	if drained {
+		action = "drain"
+	}
+	_, err := c.post(ctx, server.ReasonRequest{Reason: store.RunnerUpdate}, "hosts", host, action)
+	return err
+}
+
+func runRunnerUpdate(ctx context.Context, args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("runner-update", flag.ContinueOnError)
+	client := operatorFlags(fs)
+	if helped, err := parseFlags(fs, args, stderr); err != nil || helped {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(cmp.Or(os.Getenv("XDG_RUNTIME_DIR"), os.TempDir()), "fleetinator-runner-update.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("another runner-update holds %s: %w", lock.Name(), err)
+	}
+	return runnerupdate.Run(ctx, client)
 }
 
 func runDrain(ctx context.Context, args []string, stdout, stderr io.Writer) error {

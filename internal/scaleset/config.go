@@ -40,10 +40,10 @@ func ciKind(os string) string {
 	return "ci-linux"
 }
 
-func (c setConfig) request(id int) store.CIRequest {
-	kind := ciKind(c.OS)
-	resources := scorer.ResourceVector{SlotKind: kind, WorkloadKind: kind, CPUCores: c.CPUCores, MemGB: c.MemGB}
-	if c.OS == "darwin" {
+func CIResources(os string) scorer.ResourceVector {
+	kind := ciKind(os)
+	resources := scorer.ResourceVector{SlotKind: kind, WorkloadKind: kind}
+	if os == "darwin" {
 		resources.OS = "darwin"
 		resources.RequiredCapabilities = []string{"fleetinator-ci"}
 		resources.RequiredVolume = "/Volumes/CI"
@@ -52,6 +52,12 @@ func (c setConfig) request(id int) store.CIRequest {
 		resources.OS = "linux"
 		resources.RequiredCapabilities = []string{"containers", "fleetinator-ci"}
 	}
+	return resources
+}
+
+func (c setConfig) request(id int) store.CIRequest {
+	resources := CIResources(c.OS)
+	resources.CPUCores, resources.MemGB = c.CPUCores, c.MemGB
 	return store.CIRequest{ScaleSetID: id, ScaleSetName: c.Name, Resources: resources}
 }
 

@@ -181,28 +181,35 @@ func (s *Server) handlePick(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
+	s.setDrained(w, r, true)
+}
+
+func (s *Server) handleUndrain(w http.ResponseWriter, r *http.Request) {
+	s.setDrained(w, r, false)
+}
+
+func (s *Server) setDrained(w http.ResponseWriter, r *http.Request, drained bool) {
 	var body ReasonRequest
 	if r.ContentLength != 0 && !decodeStrictBody(w, r, &body) {
 		return
 	}
-	s.setDrained(w, r, true, func(host string) error {
-		return s.store.Drain(r.Context(), host, body.Reason, s.cfg.Now())
-	})
-}
-
-func (s *Server) handleUndrain(w http.ResponseWriter, r *http.Request) {
-	s.setDrained(w, r, false, func(host string) error {
-		return s.store.Undrain(r.Context(), host)
-	})
-}
-
-func (s *Server) setDrained(w http.ResponseWriter, r *http.Request, drained bool, apply func(host string) error) {
 	host := r.PathValue("host")
 	if _, known := s.reg.Host(host); !known {
 		writeError(w, http.StatusNotFound, "unknown host")
 		return
 	}
-	if err := apply(host); err != nil {
+	var err error
+	if drained {
+		err = s.store.Drain(r.Context(), host, body.Reason, s.cfg.Now())
+	} else {
+		err = s.store.Undrain(r.Context(), host, body.Reason)
+		if err == nil && body.Reason != "" {
+			var occupancy map[string]store.HostOccupancy
+			occupancy, err = s.store.Occupancy(r.Context())
+			drained = occupancy[host].Drained
+		}
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}

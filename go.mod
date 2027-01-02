@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/actions/scaleset v0.5.1-0.20261225120751-8acc0ced6550
 	github.com/google/uuid v1.6.0
+	golang.org/x/mod v0.42.0
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.64.0
 )

@@ -46,6 +46,8 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 		return runBackup(ctx, args[1:], stdout, stderr)
 	case "hosts":
 		return runHosts(args[1:], stdout, stderr)
+	case "runner-update":
+		return runRunnerUpdate(ctx, args[1:], stderr)
 	case "drain":
 		return runDrain(ctx, args[1:], stdout, stderr)
 	case "undrain":
@@ -78,6 +80,7 @@ Commands:
   status     Show live fleet status from fleetinator server
   pick       Preview where a workload would be placed
   decisions  Show the placement audit log
+  runner-update  Propose and roll out GitHub Actions runner pins
   drain      Stop new placements on a host
   undrain    Allow placements on a drained host
   worker     Force-release a stuck worker slot
