@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -151,6 +152,83 @@ func TestPriorityIsBounded(t *testing.T) {
 		req.WorkloadKind, req.BasePriority = "ci", priority
 		if _, err := req.Normalize(); (err == nil) != ok {
 			t.Errorf("priority %d: expected ok=%v, got %v", priority, ok, err)
+		}
+	}
+}
+
+func TestSlotLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		slot            string
+		lifecycle, want Lifecycle
+	}{
+		{"", "", LifecycleHeartbeat},
+		{"", LifecycleHeartbeat, LifecycleHeartbeat},
+		{"", LifecycleT3RunVerified, LifecycleT3RunVerified},
+		{"", LifecycleWorkerBacked, ""},
+		{"unfret-mac", "", LifecycleWorkerBacked},
+		{"unfret-mac", LifecycleWorkerBacked, LifecycleWorkerBacked},
+		{"unfret-mac", LifecycleHeartbeat, LifecycleHeartbeat},
+		{"unfret-mac", LifecycleT3RunVerified, ""},
+		{"ci-linux", LifecycleHeartbeat, ""},
+		{"ci-macos", LifecycleHeartbeat, ""},
+		{"unfret-linux", LifecycleHeartbeat, ""},
+		{"ci-linux", "", LifecycleWorkerBacked},
+	} {
+		req := ReservationRequest{IdempotencyKey: "key", BasePriority: 1, Lifecycle: tc.lifecycle,
+			ResourceVector: scorer.ResourceVector{WorkloadKind: "test", SlotKind: tc.slot}}
+		got, err := req.Normalize()
+		if (err != nil) != (tc.want == "") || err == nil && got.Lifecycle != tc.want {
+			t.Errorf("slot %q lifecycle %q: got %q, %v, want %q", tc.slot, tc.lifecycle, got.Lifecycle, err, tc.want)
+		}
+	}
+}
+
+func TestNormalizeExcludeHosts(t *testing.T) {
+	for _, tc := range []struct{ hosts, want []string }{
+		{nil, nil},
+		{[]string{}, nil},
+		{[]string{"studio", "mini", "studio"}, []string{"mini", "studio"}},
+	} {
+		req := ReservationRequest{IdempotencyKey: "key", BasePriority: 1,
+			ResourceVector: scorer.ResourceVector{WorkloadKind: "test", ExcludeHosts: tc.hosts}}
+		got, err := req.Normalize()
+		if err != nil || !slices.Equal(got.ExcludeHosts, tc.want) || (got.ExcludeHosts == nil) != (tc.want == nil) {
+			t.Errorf("excludeHosts %#v: got %#v, %v, want %#v", tc.hosts, got.ExcludeHosts, err, tc.want)
+		}
+	}
+}
+
+func TestMacSlotVacant(t *testing.T) {
+	type holders = []telemetry.SlotHolder
+	for name, tc := range map[string]struct {
+		sampled, received time.Duration
+		freshness         telemetry.Freshness
+		holders           holders
+		slots             []int
+		probeError        string
+		want              bool
+	}{
+		"before expiry":                    {-time.Second, -time.Second, telemetry.FreshnessFresh, nil, nil, "", false},
+		"at expiry":                        {0, 0, telemetry.FreshnessFresh, nil, nil, "", false},
+		"vacant":                           {time.Second, time.Second, telemetry.FreshnessFresh, nil, nil, "", true},
+		"agent clock ahead":                {time.Minute, -time.Second, telemetry.FreshnessFresh, nil, nil, "", false},
+		"agent clock behind":               {-time.Minute, time.Second, telemetry.FreshnessFresh, nil, nil, "", true},
+		"other holder":                     {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build"}}, []int{1}, "", true},
+		"other lease":                      {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build", LeaseID: "other"}}, []int{1}, "", true},
+		"review running":                   {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, "", false},
+		"review lease under another label": {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build", LeaseID: "review"}}, []int{1}, "", false},
+		"malformed holder":                 {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Malformed: true}}, []int{1}, "", false},
+		"legacy holder without a label":    {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Legacy: true}}, []int{1}, "", false},
+		"occupied slot without a holder":   {time.Second, time.Second, telemetry.FreshnessFresh, holders{{Slot: 1, Label: "build"}}, []int{1, 2}, "", false},
+		"probe failed":                     {time.Second, time.Second, telemetry.FreshnessFresh, nil, nil, "probe failed", false},
+		"stale":                            {time.Second, time.Second, telemetry.FreshnessStale, nil, nil, "", false},
+	} {
+		rec := telemetry.CachedReport{
+			Report:     telemetry.HostReport{SampledAt: testNow.Add(tc.sampled), HeavySlotHolders: tc.holders, HeavySlots: tc.slots, HeavySlotError: tc.probeError},
+			ReceivedAt: testNow.Add(tc.received),
+		}
+		if got := macSlotVacant(rec, tc.freshness, "review", testNow); got != tc.want {
+			t.Errorf("%s: got vacant=%v, want %v", name, got, tc.want)
 		}
 	}
 }

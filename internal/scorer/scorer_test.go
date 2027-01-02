@@ -33,6 +33,7 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 	leased := Allocation{LeaseID: "lease-1", CPUCores: 4}
+	mac := []Allocation{{SlotKind: "unfret-mac", LeaseID: "review", CPUCores: 4}}
 	holder := func(slot int, lease, cwd string) telemetry.SlotHolder {
 		return telemetry.SlotHolder{Slot: slot, PID: 1, LeaseID: lease, CWD: cwd}
 	}
@@ -55,6 +56,11 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 		"duplicate holder counts once":                      {0, nil, []telemetry.SlotHolder{holder(2, "", "/x"), holder(2, "", "/x")}, []int{2}, perSlot, 0, 1},
 		"malformed holder is unleased":                      {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "lease-1", CWD: "/w/tree", Malformed: true}}, nil, 4 + perSlot, 0, 1},
 		"slot from an agent without holders is unleased":    {0, nil, nil, []int{1, 3}, 2 * perSlot, 0, 2},
+		"Mac worker without a lease ID":                     {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, 4, 1, 0},
+		"Mac worker in a report older than the lease":       {0, []Allocation{{SlotKind: "unfret-mac", LeaseID: "review", CPUCores: 4, PendingSample: true}}, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, 4 + perSlot, 0, 1},
+		"other heavy job on the Mac":                        {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "build"}}, nil, 4 + perSlot, 0, 1},
+		"explicit lease takes precedence":                   {0, mac, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker", LeaseID: "other"}}, nil, 4 + perSlot, 0, 1},
+		"Mac worker without a Mac lease":                    {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, nil, 4 + perSlot, 0, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := idleHost("linux-1", "linux", 1, 1)
@@ -92,6 +98,7 @@ func TestBenchmarkWeightingGolden(t *testing.T) {
 
 func TestTierOrdering(t *testing.T) {
 	linux, mac, laptop := idleHost("bee", "linux", 2652, 15182), idleHost("mini", "darwin", 4259, 29185), idleHost("laptop", "darwin", 9000, 90000)
+	studio := idleHost("studio", "darwin", 2720, 21800)
 	laptop.Config.AlwaysOn = false
 	busyLinux := linux
 	busyLinux.Drained = true
@@ -122,6 +129,8 @@ func TestTierOrdering(t *testing.T) {
 		"spill to an always-on mac at once": {ResourceVector{}, []Host{mac, busyLinux}, "mini", OutcomePlaced},
 		"linux only":                        {ResourceVector{OS: "linux"}, []Host{mac, busyLinux}, "", OutcomeQueued},
 		"darwin only":                       {ResourceVector{OS: "darwin"}, []Host{drainedMac, linux}, "", OutcomeQueued},
+		"preferred Mac excluded":            {ResourceVector{OS: "darwin", ExcludeHosts: []string{"mini"}}, []Host{mac, studio, linux}, "studio", OutcomePlaced},
+		"all Macs excluded":                 {ResourceVector{OS: "darwin", ExcludeHosts: []string{"mini", "studio"}}, []Host{mac, studio, linux}, "", OutcomeRejected},
 		"mac-only slot":                     {ResourceVector{SlotKind: "ci-darwin"}, []Host{mac, linux}, "mini", OutcomePlaced},
 		"laptop excluded":                   {ResourceVector{}, []Host{laptop, drainedMac}, "", OutcomeQueued},
 		"laptop only after always-on":       {ResourceVector{AllowLaptop: true}, []Host{laptop, mac}, "mini", OutcomePlaced},
@@ -180,6 +189,7 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		queue   bool
 	}{
 		"healthy":          {},
+		"excluded host":    {req: ResourceVector{ExcludeHosts: []string{"mac-1"}}, reason: "excluded by caller"},
 		"missing T3":       {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3 = nil }, reason: "T3 telemetry is missing"},
 		"stale T3":         {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3.SampledAt = h.Now.Add(-time.Minute) }, reason: "T3 telemetry is stale"},
 		"stale controller": {queue: true, req: t3, mutate: func(h *Host) { h.ControllerFreshness = telemetry.FreshnessStale }, reason: "controller telemetry"},
@@ -244,6 +254,11 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 			h.Allocations = []Allocation{{LeaseID: "ci", SlotKind: "ci-darwin", SlotIndex: 1}, {LeaseID: "new"}}
 			h.Report.HeavySlotHolders = []telemetry.SlotHolder{{Slot: 1, LeaseID: "ci"}}
 		}, reason: "heavy-run-turn slots", slotCap: slotCap},
+		"Mac review needs a heavy slot": {req: ResourceVector{SlotKind: "unfret-mac"}, mutate: func(h *Host) {
+			h.Config.CISlots["unfret-mac"] = 1
+			h.Config.HeavyRunSlots = 1
+			h.Report.HeavySlots = []int{1}
+		}, reason: "heavy-run-turn slots", slotCap: slotCap},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, other := idleHost("mac-1", "darwin", 2000, 20000), idleHost("mac-2", "darwin", 4000, 40000)
@@ -303,6 +318,10 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 			[]Allocation{{LeaseID: "a"}}, []telemetry.SlotHolder{{Slot: 1, CWD: "/w"}}, nil, 2},
 		"slots without a holder count once": {
 			[]Allocation{{LeaseID: "a"}}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "a"}}, []int{1, 2}, 2},
+		"Mac review reserves a heavy slot before ready": {
+			[]Allocation{{SlotKind: "unfret-mac"}}, nil, nil, 1},
+		"Mac review holds its reserved heavy slot": {
+			[]Allocation{{SlotKind: "unfret-mac"}}, []telemetry.SlotHolder{{Slot: 1, Label: "unfret-mac-worker"}}, []int{1}, 1},
 	} {
 		h := idleHost("linux-1", "linux", 1, 1)
 		h.Allocations, h.Report.HeavySlotHolders, h.Report.HeavySlots = tc.allocations, tc.holders, tc.legacySlots
