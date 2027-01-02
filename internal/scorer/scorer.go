@@ -229,6 +229,10 @@ func evaluate(req ResourceVector, h Host) Candidate {
 		c.queueRetained = h.Freshness == telemetry.FreshnessStale
 		return c
 	}
+	if reason := simulatorLoad(req, h); reason != "" {
+		c.Status, c.Reason = StatusUnavailable, reason
+		return c
+	}
 	if req.T3 != nil {
 		_, c.Status, c.Reason = ResolveT3Target(req, h)
 		if c.Status != StatusEligible {
@@ -340,6 +344,19 @@ func unhealthyReason(req ResourceVector, h Host) string {
 		case rep.Simlock == nil:
 			return "simlock telemetry missing"
 		}
+	}
+	if len(rep.Disks) == 0 {
+		return "disk telemetry missing"
+	}
+	if req.RequiredVolume != "" && !slices.ContainsFunc(rep.Disks, isVolume(req.RequiredVolume)) {
+		return fmt.Sprintf("volume %q not mounted", req.RequiredVolume)
+	}
+	return ""
+}
+
+func simulatorLoad(req ResourceVector, h Host) string {
+	if req.NeedsSimulator {
+		rep := h.Report
 		leased := 0
 		for _, a := range h.Allocations {
 			if !a.NeedsSimulator {
@@ -354,22 +371,32 @@ func unhealthyReason(req ResourceVector, h Host) string {
 			return fmt.Sprintf("simulators full (%d running + %d reserved + %d leased of %d)", rep.Simlock.Running, rep.Simlock.Reserved, leased, rep.Simlock.MaxRunning)
 		}
 	}
-	if len(rep.Disks) == 0 {
-		return "disk telemetry missing"
-	}
-	if req.RequiredVolume != "" && !slices.ContainsFunc(rep.Disks, isVolume(req.RequiredVolume)) {
-		return fmt.Sprintf("volume %q not mounted", req.RequiredVolume)
-	}
 	return ""
 }
 
-func loadReason(req ResourceVector, h Host) string {
-	rep := h.Report
+func Serving(req ResourceVector, h Host) bool {
+	_, allowed := tier(req, h.Config)
+	return allowed && impossibleReason(req, h) == "" && unhealthyReason(req, h) == "" &&
+		availabilityReason(h) == "" && diskReason(req, h) == "" &&
+		(!needsHeavySlot(req.SlotKind) || h.Report.HeavySlotError == "")
+}
+
+func availabilityReason(h Host) string {
 	switch {
 	case h.Drained:
 		return "host is drained"
 	case slices.ContainsFunc(h.Allocations, func(a Allocation) bool { return a.Unknown }):
 		return "host has work in unknown state"
+	}
+	return ""
+}
+
+func loadReason(req ResourceVector, h Host) string {
+	if reason := availabilityReason(h); reason != "" {
+		return reason
+	}
+	rep := h.Report
+	switch {
 	case rep.CPUUsedPercent == nil:
 		return "cpu telemetry missing"
 	case *rep.CPUUsedPercent >= maxCPUPercent:
@@ -382,6 +409,10 @@ func loadReason(req ResourceVector, h Host) string {
 		return "severe OS pressure"
 	}
 
+	return diskReason(req, h)
+}
+
+func diskReason(req ResourceVector, h Host) string {
 	floor := defaultDiskFloorGB
 	if h.Config.HeavyRunMinFreeGB != nil && *h.Config.HeavyRunMinFreeGB > floor {
 		floor = *h.Config.HeavyRunMinFreeGB

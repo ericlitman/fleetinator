@@ -545,6 +545,10 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	return out, nil
 }
 
+func (s *Store) OccupiedFleet(ctx context.Context, fleet Fleet) ([]scorer.Host, error) {
+	return occupiedFleet(ctx, s.db, fleet)
+}
+
 func (s *Store) Occupancy(ctx context.Context) (map[string]HostOccupancy, error) {
 	return readOccupancy(ctx, s.db)
 }
@@ -865,7 +869,14 @@ func (s *Store) Undrain(ctx context.Context, host, reason string) error {
 	return err
 }
 
+func (s *Store) LatestDecisionID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.ro.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM placement_decisions").Scan(&id)
+	return id, err
+}
+
 type DecisionFilter struct {
+	AfterID      int64
 	Host         string
 	WorkloadKind string
 	// Limit returns only the newest records when it is positive.
@@ -898,6 +909,6 @@ func (s *Store) EachDecision(ctx context.Context, f DecisionFilter, each func(De
 		return d, err
 	}, each, `SELECT id, reservation_id, workload_kind, selected_host, outcome, effective_priority, score, candidates_json, reason, created_at
 		FROM placement_decisions
-		WHERE (?1 = '' OR selected_host = ?1) AND (?2 = '' OR workload_kind = ?2)
-		ORDER BY id DESC LIMIT ?3`, f.Host, f.WorkloadKind, limit)
+		WHERE id > ?4 AND (?1 = '' OR selected_host = ?1) AND (?2 = '' OR workload_kind = ?2)
+		ORDER BY id DESC LIMIT ?3`, f.Host, f.WorkloadKind, limit, f.AfterID)
 }

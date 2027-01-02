@@ -97,7 +97,7 @@ func readConfig(path string) (config, error) {
 	return c, nil
 }
 
-func New(path string, reg registry.Registry, tokens map[string]string, db *store.Store, fleet store.Fleet, agingRate float64, log *slog.Logger) (*Manager, error) {
+func New(path string, reg registry.Registry, tokens map[string]string, db *store.Store, fleet store.Fleet, agingRate float64, log *slog.Logger, reaped func(host, kind, id string)) (*Manager, error) {
 	c, err := readConfig(path)
 	if err != nil {
 		return nil, err
@@ -110,7 +110,7 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 	if err != nil {
 		return nil, fmt.Errorf("invalid GitHub App credentials or organization: %s", auth.SanitizeError(err))
 	}
-	m := &Manager{config: c, github: client, db: db, fleet: fleet, agingRate: agingRate, log: log,
+	m := &Manager{reaped: reaped, config: c, github: client, db: db, fleet: fleet, agingRate: agingRate, log: log,
 		agents: make(map[string]agentClient), wake: make(chan struct{}, 1), results: make(chan pollResult, len(c.Sets))}
 	usedOS := make(map[string]bool)
 	for _, s := range c.Sets {
@@ -128,7 +128,9 @@ func New(path string, reg registry.Registry, tokens map[string]string, db *store
 		}
 	}
 	for _, s := range c.Sets {
-		m.sets = append(m.sets, &scaleSet{cfg: s, hints: make(chan struct{}, 1)})
+		set := &scaleSet{cfg: s, hints: make(chan struct{}, 1)}
+		set.publish()
+		m.sets = append(m.sets, set)
 	}
 	return m, nil
 }

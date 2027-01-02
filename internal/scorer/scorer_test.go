@@ -369,3 +369,37 @@ func TestAttributeWorkflowHolders(t *testing.T) {
 		}
 	}
 }
+
+func TestServing(t *testing.T) {
+	req := ResourceVector{SlotKind: UnfretMacSlot, OS: "darwin", NeedsSimulator: true, CPUCores: 4, MemGB: 8}
+	for _, tc := range []struct {
+		name   string
+		change func(*Host)
+		want   bool
+	}{
+		{"busy", func(h *Host) {
+			h.Report.CPUUsedPercent = ptr(99.0)
+			h.Report.MemAvailRatio = ptr(0.01)
+			h.Report.Simlock.Running = 1
+			h.Allocations = []Allocation{{SlotKind: UnfretMacSlot, SlotIndex: 1}}
+			h.Held = true
+		}, true},
+		{"impossible", func(h *Host) { h.Config.TotalCPUCores = 2 }, false},
+		{"missing slot", func(h *Host) { h.Config.CISlots = nil }, false},
+		{"missing simulator", func(h *Host) { h.Report.Simlock = nil }, false},
+		{"probe failed", func(h *Host) { h.Report.HeavySlotError = "failed" }, false},
+		{"unknown", func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, false},
+		{"drained", func(h *Host) { h.Drained = true }, false},
+		{"disk floor", func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(101) }, false},
+		{"pending volume", func(h *Host) { h.Allocations = []Allocation{{PendingSample: true, DiskGB: 61}} }, false},
+		{"laptop", func(h *Host) { h.Config.AlwaysOn = false }, false},
+	} {
+		h := idleHost("mac", "darwin", 1, 1)
+		h.Config.CISlots[UnfretMacSlot] = 1
+		h.Report.Simlock = &telemetry.SimlockStatus{MaxRunning: 1}
+		tc.change(&h)
+		if got := Serving(req, h); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
+	"github.com/ericlitman/fleetinator/internal/health"
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/scaleset"
 	"github.com/ericlitman/fleetinator/internal/scorer"
@@ -44,6 +45,7 @@ type Config struct {
 }
 
 type Server struct {
+	monitor   health.Monitor
 	ci        *scaleset.Manager
 	webhook   http.Handler
 	cfg       Config
@@ -80,11 +82,13 @@ func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: st, cache: cache, startedAt: cfg.Now(), reg: reg, tokens: tokens}
+	s.monitor = health.Monitor{DB: st, Fleet: s.fleet, Now: cfg.Now, Log: cfg.Logger}
 	if cfg.ScaleSetsPath != "" {
-		s.ci, err = scaleset.New(cfg.ScaleSetsPath, reg, tokens, st, s.fleet, cfg.AgingRate, cfg.Logger)
+		s.ci, err = scaleset.New(cfg.ScaleSetsPath, reg, tokens, st, s.fleet, cfg.AgingRate, cfg.Logger, s.monitor.Reaped)
 		if err != nil {
 			return nil, err
 		}
+		s.monitor.Sets = s.ci
 	}
 	if cfg.WebhookListen != "" {
 		host, _, err := net.SplitHostPort(cfg.WebhookListen)
@@ -149,6 +153,7 @@ type HostStatus struct {
 }
 
 type StatusResponse struct {
+	Alerts      health.Status              `json:"alerts"`
 	CIRunners   []store.CIRunner           `json:"ciRunners,omitempty"`
 	GeneratedAt time.Time                  `json:"generatedAt"`
 	Shhwitch    telemetry.ShhwitchSnapshot `json:"shhwitch"`
@@ -245,6 +250,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
+		Alerts:      s.monitor.Status(),
 		CIRunners:   runners,
 		GeneratedAt: s.cfg.Now().UTC(),
 		Shhwitch:    shh,
@@ -352,6 +358,9 @@ func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 			defer done()
 			_ = srv.Shutdown(shutdown)
 		})
+	}
+	if err := s.monitor.Start(ctx, &wg); err != nil {
+		return err
 	}
 	wg.Go(func() { s.reconcileLoop(ctx) })
 	serve(addr, s.Handler())

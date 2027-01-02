@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -34,7 +35,9 @@ func post(ctx context.Context, service, endpoint string, payload any, result any
 		return fmt.Errorf("%s: HTTP %d", service, resp.StatusCode)
 	}
 	if result != nil {
-		return json.NewDecoder(resp.Body).Decode(result)
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(result); err != nil {
+			return fmt.Errorf("%s: invalid response", service)
+		}
 	}
 	return nil
 }
@@ -47,6 +50,33 @@ func Resolve(ctx context.Context, key, title, body string) error {
 	return hark(ctx, key, "", title, body)
 }
 
+func truncate(s string, limit int) string {
+	for i := range s {
+		if limit == 0 {
+			return s[:i]
+		}
+		limit--
+	}
+	return s
+}
+
+type harkReply struct {
+	OK           bool
+	PageID       string
+	Delivered    int
+	Deduplicated bool
+}
+
+func (r harkReply) delivery(page bool) (accepted, resolve bool) {
+	if !r.OK || !page {
+		return r.OK, false
+	}
+	if r.Delivered == 0 && !r.Deduplicated {
+		return false, true
+	}
+	return r.PageID != "" && (r.Delivered > 0 || r.Deduplicated), false
+}
+
 func hark(ctx context.Context, key, urgency, title, body string) error {
 	webhook, group := os.Getenv("HARK_INFRA_WEBHOOK_URL"), os.Getenv("HARK_INFRA_ONCALL_GROUP_ID")
 	if webhook == "" || group == "" {
@@ -55,23 +85,22 @@ func hark(ctx context.Context, key, urgency, title, body string) error {
 	if token := os.Getenv("HARK_AGENT_TOKEN"); token != "" {
 		body = strings.ReplaceAll(body, token, "[redacted]")
 	}
-	payload := map[string]string{"oncall": group, "dedupKey": key, "title": title, "body": body}
+	payload := map[string]string{"oncall": group, "dedupKey": key, "title": truncate(title, 80), "body": truncate(body, 2000)}
 	if urgency == "" {
 		payload["action"] = "resolve"
 	} else {
 		payload["urgency"] = urgency
 	}
-	var reply struct {
-		OK           bool
-		PageID       string
-		Delivered    int
-		Deduplicated bool
-	}
+	var reply harkReply
 	if err := post(ctx, "Hark", webhook, payload, &reply); err != nil {
 		return err
 	}
-	if !reply.OK || (urgency != "" && (reply.PageID == "" || (reply.Delivered == 0 && !reply.Deduplicated))) {
-		return fmt.Errorf("hark: %s was not delivered", key)
+	if accepted, resolve := reply.delivery(urgency != ""); !accepted {
+		err := fmt.Errorf("hark: %s was not delivered", key)
+		if resolve {
+			return errors.Join(err, Resolve(ctx, key, title, "No device received this page."))
+		}
+		return err
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	gh "github.com/actions/scaleset"
@@ -20,6 +21,7 @@ import (
 )
 
 type Manager struct {
+	reaped    func(host, kind, id string)
 	config    config
 	github    *gh.Client
 	db        *store.Store
@@ -39,6 +41,9 @@ type slot struct {
 }
 
 type scaleSet struct {
+	polls                                  pollHealth
+	scale                                  Scale
+	snapshot                               atomic.Pointer[Snapshot]
 	cfg                                    setConfig
 	id                                     int
 	session                                *gh.MessageSessionClient
@@ -115,6 +120,7 @@ func (m *Manager) Run(ctx context.Context) {
 			s.cancel = nil
 			if s.session == nil {
 				if result.err != nil {
+					s.finishPoll(false, true)
 					m.log.Warn("scale set open failed", "set", s.cfg.Name, "err", result.err)
 					continue
 				}
@@ -123,6 +129,7 @@ func (m *Manager) Run(ctx context.Context) {
 				break
 			}
 			if result.err != nil && !result.canceled {
+				s.finishPoll(false, true)
 				m.log.Warn("message poll failed", "set", s.cfg.Name, "err", githubError(result.err))
 				closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
 				m.closeSession(closeCtx, s)
@@ -130,9 +137,11 @@ func (m *Manager) Run(ctx context.Context) {
 				continue
 			}
 			if err := m.receive(ctx, result); err != nil {
+				s.finishPoll(false, true)
 				m.log.Warn("cannot process scale set observation", "set", s.cfg.Name, "err", err)
 				continue
 			}
+			s.finishPoll(result.canceled && result.msg == nil, false)
 			if result.msg != nil || !result.canceled {
 				s.outstanding = s.polling
 			}
@@ -217,8 +226,13 @@ func (m *Manager) poll(ctx context.Context, wake bool) {
 		s.polling = max(0, s.capacity)
 		s.outstanding = max(s.outstanding, s.polling)
 		session, last, capacity := s.session, s.lastID, s.polling
+		begin := time.Now()
+		if s.polls.since.IsZero() {
+			s.polls.since = begin
+			s.publish()
+		}
 		go func() {
-			result := pollResult{set: s, begin: time.Now()}
+			result := pollResult{set: s, begin: begin}
 			if session == nil {
 				result.id, result.session, result.err = m.open(poll, s.cfg)
 			} else {
@@ -364,6 +378,8 @@ func (m *Manager) offer(ctx context.Context, now time.Time) error {
 				s.capacity--
 			}
 		}
+		s.scale = Scale{Desired: d.assigned, Running: d.running, Offered: d.offered, Capacity: s.capacity}
+		s.publish()
 		p := PlanReconcile(d)
 		prioritizeOffers(rows[i], chosen[i])
 		for _, r := range rows[i] {
@@ -483,7 +499,11 @@ func (m *Manager) recover(ctx context.Context, r store.CIRunner, reap bool) erro
 		if err := m.remove(ctx, r); err != nil && !errors.Is(err, gh.RunnerNotFoundError) {
 			return err
 		}
-		return m.db.ReleaseCI(ctx, r, "agent fenced absent worker", time.Now())
+		if err := m.db.ReleaseCI(ctx, r, "agent fenced absent worker", time.Now()); err != nil {
+			return err
+		}
+		m.reaped(r.Host, r.ScaleSetName, r.WorkerID)
+		return nil
 	}
 	if w.State == "running" {
 		return m.db.MarkWorkerRunning(ctx, r, time.Now())
@@ -512,8 +532,11 @@ func (m *Manager) recover(ctx context.Context, r store.CIRunner, reap bool) erro
 			return err
 		}
 	}
-	_, err = agent.call(ctx, "reap", w, "")
-	return err
+	if _, err = agent.call(ctx, "reap", w, ""); err != nil {
+		return err
+	}
+	m.reaped(r.Host, r.ScaleSetName, r.WorkerID)
+	return nil
 }
 
 func (m *Manager) remove(ctx context.Context, r store.CIRunner) error {

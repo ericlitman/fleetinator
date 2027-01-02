@@ -92,6 +92,8 @@ func (s *Server) observeSandboxes(ctx context.Context, report telemetry.HostRepo
 	for _, id := range orphans {
 		if err := s.deleteSandbox(ctx, report.Host, id); err != nil {
 			s.cfg.Logger.Warn("cannot remove orphan sandbox", "host", report.Host, "id", id, "err", auth.SanitizeError(err))
+		} else {
+			s.monitor.Reaped(report.Host, "unfret-linux", id)
 		}
 	}
 	return nil
@@ -126,8 +128,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey: fmt.Sprintf("unfret-linux:%s:%d:%s", owner, size.Disk, uuid.NewString()),
 		BasePriority:   1, Lifecycle: store.LifecycleWorkerBacked,
 		Template: body.Template, Metadata: body.Metadata,
-		ResourceVector: scorer.ResourceVector{WorkloadKind: "unfret-linux", SlotKind: "unfret-linux", OS: "linux",
-			RequiredCapabilities: []string{"containers", "runsc"}, CPUCores: size.CPU, MemGB: size.Memory, DiskGB: size.Disk, RequiredVolume: sandbox.VolumeRoot, Overflow: scorer.OverflowCloud},
+		ResourceVector: sandbox.Resources(size.CPU, size.Memory, size.Disk),
 	}).Normalize()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

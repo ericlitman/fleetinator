@@ -3,6 +3,7 @@ package sandbox
 import (
 	"regexp"
 
+	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
 
@@ -18,4 +19,9 @@ type Create struct {
 	CPU      float64 `json:"cpu"`
 	Memory   float64 `json:"memory"`
 	DiskGB   int     `json:"diskGb"`
+}
+
+func Resources(cpu, memory float64, disk int) scorer.ResourceVector {
+	return scorer.ResourceVector{WorkloadKind: "unfret-linux", SlotKind: "unfret-linux", OS: "linux",
+		RequiredCapabilities: []string{"containers", "runsc"}, CPUCores: cpu, MemGB: memory, DiskGB: disk, RequiredVolume: VolumeRoot, Overflow: scorer.OverflowCloud}
 }
