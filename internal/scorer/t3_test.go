@@ -1,0 +1,107 @@
+package scorer
+
+import (
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ericlitman/fleetinator/internal/telemetry"
+)
+
+func TestResolveT3Target(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	const primary = "/a/projects/repo"
+	const other = "/alt"
+	project := func(path string) telemetry.T3Project {
+		return telemetry.T3Project{WorkspaceRoot: path, CanonicalKey: "github.com/org/repo"}
+	}
+	for name, tc := range map[string]struct {
+		change func(*ResourceVector, *Host)
+		status CandidateStatus
+		path   string
+	}{
+		"sorted checkout": {nil, StatusEligible, primary},
+		"preferred":       {func(r *ResourceVector, _ *Host) { r.T3.PreferredProjects = map[string]string{"worker": other} }, StatusEligible, other},
+		"preferred gone":  {func(r *ResourceVector, _ *Host) { r.T3.PreferredProjects = map[string]string{"worker": "/gone"} }, StatusEligible, primary},
+		"retained project gone": {func(r *ResourceVector, _ *Host) {
+			r.RetainedHost = "worker"
+			r.T3.PreferredProjects = map[string]string{"worker": "/gone"}
+		}, StatusImpossible, ""},
+		"sole":         {func(_ *ResourceVector, h *Host) { h.Report.T3.Projects = []telemetry.T3Project{project(other)} }, StatusEligible, other},
+		"ambiguous":    {func(r *ResourceVector, _ *Host) { r.T3.CheckoutDir = "none" }, StatusImpossible, ""},
+		"repo missing": {func(r *ResourceVector, _ *Host) { r.T3.Repo = "org/missing" }, StatusImpossible, ""},
+		"controller local": {func(r *ResourceVector, h *Host) {
+			r.T3.ControllerHost = "worker"
+			r.T3.ControllerEnvironmentID = "env"
+			h.ControllerT3 = nil
+		}, StatusEligible, primary},
+		"controller missing":      {func(_ *ResourceVector, h *Host) { h.ControllerT3 = nil }, StatusUnavailable, ""},
+		"controller stale":        {func(_ *ResourceVector, h *Host) { h.ControllerFreshness = telemetry.FreshnessStale }, StatusUnavailable, ""},
+		"controller sample stale": {func(_ *ResourceVector, h *Host) { h.ControllerT3.SampledAt = now.Add(-time.Minute) }, StatusUnavailable, ""},
+		"host sample stale":       {func(_ *ResourceVector, h *Host) { h.Report.T3.SampledAt = now.Add(-time.Minute) }, StatusUnavailable, ""},
+		"wrong environment":       {func(_ *ResourceVector, h *Host) { h.Report.T3.EnvironmentID = "other" }, StatusImpossible, ""},
+		"missing link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links = nil }, StatusImpossible, ""},
+		"expired link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].ExpiresAt = now }, StatusImpossible, ""},
+		"limited link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].Access = "read-only" }, StatusImpossible, ""},
+		"no shhwitch":             {func(_ *ResourceVector, h *Host) { h.Shhwitch = nil }, StatusUnavailable, ""},
+		"disconnected":            {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "disconnected" }, StatusUnavailable, ""},
+		"empty accounts":          {func(r *ResourceVector, _ *Host) { r.T3.AccountsByHost = map[string]map[string][]string{"worker": {}} }, StatusImpossible, ""},
+		"standby only":            {func(_ *ResourceVector, h *Host) { h.Config.Accounts["claudeAgent"] = []string{"off"} }, StatusImpossible, ""},
+		"option mismatch":         {func(r *ResourceVector, _ *Host) { r.T3.Requirements[0].OptionValue = "low" }, StatusImpossible, ""},
+		"second model missing": {func(r *ResourceVector, _ *Host) {
+			r.T3.Requirements = append(r.T3.Requirements, ModelRequirement{DriverKind: "claudeAgent", Match: "exact", Model: "missing"})
+		}, StatusImpossible, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := idleHost("worker", "linux", 1, 1)
+			h.Now = now
+			h.Config.EnvironmentID = "env"
+			h.ControllerFreshness = telemetry.FreshnessFresh
+			h.ControllerT3 = &telemetry.T3Report{SampledAt: now, EnvironmentID: "ctrl", Links: []telemetry.T3Link{{EnvironmentID: "env", Access: "full-access", ExpiresAt: now.Add(time.Hour)}}}
+			h.Report.T3 = &telemetry.T3Report{SampledAt: now, EnvironmentID: "env", Projects: []telemetry.T3Project{project(other), project("/b/projects/repo"), project(primary)}}
+			models := []telemetry.ProviderModel{{ID: "claude-opus-5", Options: []telemetry.ProviderModelOption{{ID: "effort", Values: []any{"high"}}}}}
+			h.Config.Accounts = map[string][]string{"claudeAgent": {"off", "second", "first"}}
+			h.Shhwitch = &telemetry.ShhwitchHostHealth{Pools: map[string][]telemetry.ShhwitchPoolAccount{"claudeAgent": {
+				{InstanceID: "first", Installed: true, Enabled: true, Status: "warning", Models: models},
+				{InstanceID: "second", Installed: true, Enabled: true, Status: "ready", AuthStatus: "authenticated", Models: models},
+				{InstanceID: "off", Installed: true},
+			}}}
+			req := ResourceVector{T3: &T3Requirements{ControllerHost: "controller", ControllerEnvironmentID: "ctrl", Repo: "Org/Repo", CheckoutDir: "repo",
+				Requirements: []ModelRequirement{{DriverKind: "claudeAgent", Model: "opus", Match: "opus-family", OptionID: "effort", OptionValue: "high"}}}}
+			if tc.change != nil {
+				tc.change(&req, &h)
+			}
+			target, status, reason := ResolveT3Target(req, h)
+			if status != tc.status || target.ProjectPath != tc.path || status != StatusEligible && reason == "" {
+				t.Fatalf("got %s, %q, %q", status, target.ProjectPath, reason)
+			}
+			if status == StatusEligible {
+				var ids []string
+				for _, p := range target.ProviderInstances["claudeAgent"] {
+					ids = append(ids, p.ProviderInstanceID)
+					if !reflect.DeepEqual(p.AdvertisedModels, models) {
+						t.Fatalf("models for %s = %v", p.ProviderInstanceID, p.AdvertisedModels)
+					}
+				}
+				if !slices.Equal(ids, []string{"second", "first", "off"}) {
+					t.Fatalf("instances = %v", ids)
+				}
+			}
+		})
+	}
+}
+
+func TestNamedAccountReasons(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"email_mismatch": false, "duplicate_instance": false, "not_authenticated": false, "unavailable": false, "missing_provider": false,
+		"stale_quota": true, "missing_quota": true, "probe_failed": true, "metered": true, "excluded": true,
+	} {
+		account := telemetry.ShhwitchPoolAccount{InstanceID: "a", Enabled: true, Installed: true, Status: "ready", Reason: reason, Models: []telemetry.ProviderModel{{ID: "model", Options: []telemetry.ProviderModelOption{{ID: "flag", Values: []any{false}}}}}}
+		req := ModelRequirement{DriverKind: "codex", Model: "model", Match: "exact", OptionID: "flag", OptionValue: false}
+		got := providerInstances("codex", []string{"a"}, []telemetry.ShhwitchPoolAccount{account}, []ModelRequirement{req})
+		if (len(got) > 0) != want {
+			t.Errorf("%s: got %v, want runnable=%v", reason, got, want)
+		}
+	}
+}

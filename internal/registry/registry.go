@@ -111,6 +111,7 @@ func (r Registry) Validate() error {
 		}
 	}
 	seen := make(map[string]bool, len(r.Hosts))
+	environments := make(map[string]bool)
 	for _, h := range r.Hosts {
 		if !HostNameRe.MatchString(h.Host) {
 			return fmt.Errorf("invalid host name %q", h.Host)
@@ -122,6 +123,12 @@ func (r Registry) Validate() error {
 			return fmt.Errorf("duplicate host %q", h.Host)
 		}
 		seen[h.Host] = true
+		if h.EnvironmentID != "" {
+			if environments[h.EnvironmentID] {
+				return fmt.Errorf("duplicate environmentId %q", h.EnvironmentID)
+			}
+			environments[h.EnvironmentID] = true
+		}
 		if h.OS != "linux" && h.OS != "darwin" {
 			return fmt.Errorf("host %q: os must be linux or darwin, got %q", h.Host, h.OS)
 		}

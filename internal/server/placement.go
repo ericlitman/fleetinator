@@ -31,11 +31,21 @@ func (s *Server) inStartupGrace() bool {
 
 func (s *Server) fleet() []scorer.Host {
 	inGrace := s.inStartupGrace()
+	now := s.cfg.Now()
+	controller, controllerFreshness := s.cache.Get(s.reg.Controller)
+	shh := s.cache.Shhwitch()
+	leases := s.store.WorkflowLeases()
 	hosts := make([]scorer.Host, len(s.reg.Hosts))
 	for i, cfg := range s.reg.Hosts {
 		rec, freshness := s.cache.Get(cfg.Host)
-		hosts[i] = scorer.Host{Config: cfg, Freshness: freshness, InStartupGrace: inGrace, ReceivedAt: rec.ReceivedAt}
+		hosts[i] = scorer.Host{Config: cfg, Freshness: freshness, InStartupGrace: inGrace, ReceivedAt: rec.ReceivedAt,
+			Now: now, ControllerT3: controller.Report.T3, ControllerFreshness: controllerFreshness}
+		if shh.Reachable {
+			provider := shh.Hosts[cfg.Host]
+			hosts[i].Shhwitch = &provider
+		}
 		if freshness != telemetry.FreshnessMissing {
+			scorer.AttributeWorkflowHolders(&rec.Report, leases)
 			hosts[i].Report = &rec.Report
 		}
 	}
@@ -83,6 +93,10 @@ func (s *Server) reconcileLoop(ctx context.Context) {
 func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	var req store.ReservationRequest
 	if !decodeStrictBody(w, r, &req) {
+		return
+	}
+	if req.T3 != nil {
+		writeError(w, http.StatusBadRequest, "t3 requires /v1/assignments/batch")
 		return
 	}
 	req, err := req.Normalize()

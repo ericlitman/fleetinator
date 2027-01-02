@@ -164,25 +164,27 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		mutate  func(h *Host)
 		reason  string
 		slotCap bool
+		queue   bool
 	}{
 		"healthy":                        {},
+		"missing T3":                     {req: ResourceVector{T3: &T3Requirements{}}, reason: "T3 telemetry"},
 		"stale":                          {mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
 		"missing":                        {mutate: func(h *Host) { h.Freshness, h.Report = telemetry.FreshnessMissing, nil }, reason: "telemetry is missing"},
-		"drained":                        {mutate: func(h *Host) { h.Drained = true }, reason: "drained"},
-		"unknown work":                   {mutate: func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, reason: "unknown state"},
+		"drained":                        {queue: true, mutate: func(h *Host) { h.Drained = true }, reason: "drained"},
+		"unknown work":                   {queue: true, mutate: func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, reason: "unknown state"},
 		"cpu just below 95":              {mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(94.9) }},
-		"cpu at 95":                      {mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(95.0) }, reason: "cpu 95.0%"},
-		"projected cpu":                  {req: ResourceVector{CPUCores: 21}, mutate: func(h *Host) { h.Allocations = []Allocation{{CPUCores: 4}} }, reason: "cpu full"},
-		"memory ratio at floor":          {mutate: func(h *Host) { h.Report.MemAvailRatio = ptr(0.05) }, reason: "memory available ratio"},
-		"available memory":               {req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Report.MemAvailGB = ptr(8.0) }, reason: "memory full"},
-		"unreserved memory":              {req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Allocations = []Allocation{{MemGB: 56}} }, reason: "memory full"},
+		"cpu at 95":                      {queue: true, mutate: func(h *Host) { h.Report.CPUUsedPercent = ptr(95.0) }, reason: "cpu 95.0%"},
+		"projected cpu":                  {queue: true, req: ResourceVector{CPUCores: 21}, mutate: func(h *Host) { h.Allocations = []Allocation{{CPUCores: 4}} }, reason: "cpu full"},
+		"memory ratio at floor":          {queue: true, mutate: func(h *Host) { h.Report.MemAvailRatio = ptr(0.05) }, reason: "memory available ratio"},
+		"available memory":               {queue: true, req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Report.MemAvailGB = ptr(8.0) }, reason: "memory full"},
+		"unreserved memory":              {queue: true, req: ResourceVector{MemGB: 9}, mutate: func(h *Host) { h.Allocations = []Allocation{{MemGB: 56}} }, reason: "memory full"},
 		"disk at floor":                  {mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 40 }},
-		"any volume below floor":         {mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 39.9 }, reason: "/Volumes/CI has 39.9"},
+		"any volume below floor":         {queue: true, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 39.9 }, reason: "/Volumes/CI has 39.9"},
 		"required volume above floor":    {req: ResourceVector{RequiredVolume: "/home/me"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }},
-		"required volume below floor":    {req: ResourceVector{RequiredVolume: "/Volumes/CI"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }, reason: "/Volumes/CI has 1.0"},
-		"configured disk floor":          {mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(101) }, reason: "below the 101 GiB floor"},
-		"configured disk floor below 40": {mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(10); h.Report.Disks[1].FreeGB = 39.9 }, reason: "below the 40 GiB floor"},
-		"severe pressure":                {mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureSevere} }, reason: "severe OS pressure"},
+		"required volume below floor":    {queue: true, req: ResourceVector{RequiredVolume: "/Volumes/CI"}, mutate: func(h *Host) { h.Report.Disks[1].FreeGB = 1 }, reason: "/Volumes/CI has 1.0"},
+		"configured disk floor":          {queue: true, mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(101) }, reason: "below the 101 GiB floor"},
+		"configured disk floor below 40": {queue: true, mutate: func(h *Host) { h.Config.HeavyRunMinFreeGB = ptr(10); h.Report.Disks[1].FreeGB = 39.9 }, reason: "below the 40 GiB floor"},
+		"severe pressure":                {queue: true, mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureSevere} }, reason: "severe OS pressure"},
 		"elevated pressure":              {mutate: func(h *Host) { h.Report.Pressure = &telemetry.PressureSnapshot{Level: telemetry.PressureElevated} }},
 		"missing capability":             {req: ResourceVector{RequiredCapabilities: []string{"runsc"}}, reason: `missing capability "runsc"`},
 		"containers capability":          {req: ResourceVector{RequiredCapabilities: []string{"containers", "darwin"}}, mutate: func(h *Host) { h.Config.Containers = true }},
@@ -239,8 +241,14 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 						t.Errorf("retained: slot %d is already taken", d.SlotIndex)
 					}
 				}
-			} else if d.Outcome != OutcomeRetainedHostUnreachable || d.Host != "" || !strings.Contains(d.Reason, tc.reason) {
-				t.Errorf("retained: got %s %q (%s), want unreachable for %q", d.Outcome, d.Host, d.Reason, tc.reason)
+			} else {
+				want := OutcomeRetainedHostUnreachable
+				if tc.queue {
+					want = OutcomeQueued
+				}
+				if d.Outcome != want || d.Host != "" || !strings.Contains(d.Reason, tc.reason) {
+					t.Errorf("retained: got %s %q (%s), want %s for %q", d.Outcome, d.Host, d.Reason, want, tc.reason)
+				}
 			}
 		})
 	}
@@ -272,5 +280,30 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	}
 	if d := Pick(ResourceVector{RetainedHost: "gone"}, []Host{idleHost("mac-1", "darwin", 1, 1)}); d.Outcome != OutcomeRetainedHostUnreachable {
 		t.Errorf("unregistered retained host: got %s", d.Outcome)
+	}
+}
+
+func TestAttributeWorkflowHolders(t *testing.T) {
+	lease := WorkflowLease{Host: "host", EnvironmentID: "controller", LeaseID: "assigned", DeliveryRunID: "delivery", ActiveRunIDs: []string{"child"}}
+	for name, tc := range map[string]struct{ host, env, run, explicit, want string }{
+		"delivery":          {"host", "controller", "delivery", "", "assigned"},
+		"descendant":        {"host", "controller", "child", "", "assigned"},
+		"other environment": {"host", "other", "child", "", ""},
+		"other host":        {"other", "controller", "child", "", ""},
+		"other run":         {"host", "controller", "other", "", ""},
+		"explicit":          {"host", "controller", "child", "existing", "existing"},
+	} {
+		h := idleHost(tc.host, "linux", 1, 1)
+		cached := []telemetry.SlotHolder{{Slot: 1, WorkflowEnvironmentID: tc.env, WorkflowRunID: tc.run, LeaseID: tc.explicit}}
+		h.Report.HeavySlotHolders = cached
+		h.Allocations = []Allocation{{LeaseID: lease.LeaseID}}
+		AttributeWorkflowHolders(h.Report, []WorkflowLease{lease})
+		if cached[0].LeaseID != tc.explicit || h.Report.HeavySlotHolders[0].LeaseID != tc.want {
+			t.Errorf("%s: cached=%v, attributed=%v", name, cached, h.Report.HeavySlotHolders)
+		}
+		leased, unleased := HeavyHolders(h.Report, h.Allocations)
+		if (leased == 1) != (tc.want == "assigned") || heavySlotsInUse(h) != 1+unleased {
+			t.Errorf("%s: leased=%d unleased=%d slots=%d", name, leased, unleased, heavySlotsInUse(h))
+		}
 	}
 }
