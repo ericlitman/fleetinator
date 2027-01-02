@@ -173,7 +173,7 @@ func ListenUnix(path string) (*Proxy, error) {
 	}
 	p := &Proxy{conns: make(map[net.Conn]struct{}), tunnels: make(map[*tunnel]struct{}), dial: dialPublic}
 	p.server.Handler, p.server.ConnState = p, p.track
-	p.server.ReadHeaderTimeout, p.server.IdleTimeout = 5*time.Second, 30*time.Second
+	p.server.ReadHeaderTimeout, p.server.ReadTimeout = 5*time.Second, 10*time.Second
 	go func() { _ = p.server.Serve(l) }()
 	return p, nil
 }
@@ -222,6 +222,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	if host == "" || !slices.Contains(p.policy.Allow, host) {
 		p.mu.Unlock()
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -241,6 +242,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.remote = remote
 	if err != nil || ctx.Err() != nil || !slices.Contains(p.policy.Allow, host) {
 		p.mu.Unlock()
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}

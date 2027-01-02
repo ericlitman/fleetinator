@@ -110,16 +110,15 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 			Memory float64 `json:"memory"`
 			Disk   int     `json:"disk"`
 		} `json:"resources"`
-		Metadata map[string]json.RawMessage `json:"metadata"`
-		Network  sandbox.Policy             `json:"network"`
+		Metadata map[string]string `json:"metadata"`
+		Network  sandbox.Policy    `json:"network"`
 	}
 	if !decodeStrictBody(w, r, &body) {
 		return
 	}
 	size := body.Resources
-	var owner string
-	if !sandbox.Template.MatchString(body.Template) || size.CPU <= 0 || size.Memory <= 0 || size.Disk <= 0 || len(body.Network.Allow) > 0 ||
-		json.Unmarshal(body.Metadata["owner_run_id"], &owner) != nil || owner == "" {
+	owner := body.Metadata["owner_run_id"]
+	if !sandbox.Template.MatchString(body.Template) || size.CPU <= 0 || size.Memory <= 0 || size.Disk <= 0 || len(body.Network.Allow) > 0 || owner == "" {
 		writeError(w, http.StatusBadRequest, "expected a versioned Unfret template, positive resources, owner_run_id and deny-all network")
 		return
 	}
@@ -347,6 +346,12 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, box store.Insta
 			pr.Out.URL, pr.Out.Host = target, ""
 			pr.Out.Header.Del("X-Agent37-Key")
 			pr.Out.Header.Set("Authorization", "Bearer "+s.tokens[box.Host])
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if 300 <= resp.StatusCode && resp.StatusCode < 400 {
+				return errors.New("unexpected runner redirect")
+			}
+			return nil
 		},
 	}
 	proxy.ServeHTTP(w, r)

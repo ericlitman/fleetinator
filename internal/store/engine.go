@@ -57,12 +57,12 @@ const (
 )
 
 type ReservationRequest struct {
-	Template       string                     `json:"template,omitempty"`
-	Metadata       map[string]json.RawMessage `json:"metadata,omitempty"`
-	IdempotencyKey string                     `json:"idempotencyKey"`
-	BasePriority   int                        `json:"basePriority"`
-	Lifecycle      Lifecycle                  `json:"lifecycle,omitempty"`
-	WorktreePath   string                     `json:"worktreePath,omitempty"`
+	Template       string            `json:"template,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	IdempotencyKey string            `json:"idempotencyKey"`
+	BasePriority   int               `json:"basePriority"`
+	Lifecycle      Lifecycle         `json:"lifecycle,omitempty"`
+	WorktreePath   string            `json:"worktreePath,omitempty"`
 	scorer.ResourceVector
 }
 

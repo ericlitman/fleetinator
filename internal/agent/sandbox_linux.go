@@ -90,7 +90,7 @@ func (m *sandboxSupervisor) report(ctx context.Context, rep *telemetry.HostRepor
 		}
 	}
 	m.mu.Unlock()
-	if rep.RunscReady {
+	if rep.RunscReady && len(rep.Disks) > 0 {
 		rep.Disks = append(rep.Disks, telemetry.CollectDisks([]string{volumeRoot})...)
 	}
 	if len(boxes) == 0 {
@@ -99,7 +99,9 @@ func (m *sandboxSupervisor) report(ctx context.Context, rep *telemetry.HostRepor
 	fail := func(err error) {
 		rep.RunscReady, rep.RunscError = false, err.Error()
 	}
-	out, err := exec.CommandContext(ctx, "docker", "ps", "--filter", "label=fleetinator.sandbox.id", "--format", `{{.Label "fleetinator.sandbox.id"}}`).Output()
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, "docker", "ps", "--filter", "label=fleetinator.sandbox.id", "--format", `{{.Label "fleetinator.sandbox.id"}}`).Output()
 	if err != nil {
 		fail(fmt.Errorf("list running sandboxes: %w", err))
 		return
@@ -224,7 +226,11 @@ func (m *sandboxSupervisor) adopt(ctx context.Context) error {
 		if err := m.claim(b); err != nil {
 			return err
 		}
-		if err := errors.Join(b.listen(), b.loadPolicy()); err != nil {
+		err = b.listen()
+		if err == nil {
+			err = b.loadPolicy()
+		}
+		if err != nil {
 			_ = b.lock.Release()
 			return err
 		}
@@ -319,6 +325,7 @@ func (b *linuxSandbox) launch(req sandbox.Create) error {
 	}
 	return exec.Command("docker", "run", "-d", "--pull=never", "--name", containerPrefix+b.ID,
 		"--runtime=runsc-unfret", "--network=none", "--cgroup-parent=unfret-sandboxes.slice",
+		"--log-driver=json-file", "--log-opt=max-size=10m", "--log-opt=max-file=1",
 		fmt.Sprintf("--cpus=%g", req.CPU), fmt.Sprintf("--memory=%gg", req.Memory),
 		"--label", "fleetinator.sandbox.id="+b.ID, "--label", "fleetinator.worker.id="+b.WorkerID,
 		"--label", "fleetinator.lease.id="+b.LeaseID, "--label", "fleetinator.slot.index="+strconv.Itoa(b.SlotIndex),

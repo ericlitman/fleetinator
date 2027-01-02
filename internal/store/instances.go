@@ -30,7 +30,12 @@ func (s *Store) Instances(ctx context.Context, id string) ([]Instance, error) {
 }
 
 func (s *Store) MarkInstanceRunning(ctx context.Context, workerID string, now time.Time) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error { return observe(ctx, tx, workerID, true, now) })
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := changed(tx.ExecContext(ctx, `UPDATE workers SET updated_at=? WHERE id=? AND state IN ('starting','running','unknown','draining')`, now.UnixNano(), workerID)); err != nil {
+			return err
+		}
+		return observe(ctx, tx, workerID, true, now)
+	})
 }
 
 // ReleasePendingInstances releases the queued creates of an earlier server process, whose callers are gone.
