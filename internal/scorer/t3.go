@@ -59,6 +59,9 @@ func t3Failure(rep *telemetry.T3Report, now time.Time) string {
 func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatus, string) {
 	var target T3LaunchTarget
 	t, cfg := req.T3, h.Config
+	if h.Shhwitch != nil && h.Shhwitch.State == "disconnected" {
+		return target, StatusImpossible, "shhwitch reports T3 disconnected"
+	}
 	if h.Report == nil {
 		return target, StatusUnavailable, "T3 telemetry is missing"
 	}
@@ -103,7 +106,7 @@ func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatu
 		if len(accounts[driver]) == 0 {
 			return target, StatusImpossible, "no named accounts for " + driver
 		}
-		if h.Shhwitch == nil || h.Shhwitch.State == "degraded" || h.Shhwitch.State == "disconnected" {
+		if h.Shhwitch == nil {
 			return target, StatusUnavailable, "shhwitch unavailable for " + driver
 		}
 		if h.Shhwitch.EnvironmentID != "" && h.Shhwitch.EnvironmentID != cfg.EnvironmentID {
@@ -158,13 +161,15 @@ func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoo
 		case "email_mismatch", "duplicate_instance", "not_authenticated", "unavailable", "missing_provider":
 			continue
 		}
-		ready := a.Status == "ready" || a.Status == "warning"
-		if !a.Installed || a.Availability == "unavailable" || !ready && (a.Enabled || a.Status != "") {
+		if a.Availability == "unavailable" {
 			continue
 		}
 		entry := ProviderInstance{DriverKind: driver, ProviderInstanceID: id, AdvertisedModels: a.Models}
 		if !a.Enabled {
 			standby = append(standby, entry)
+			continue
+		}
+		if !a.Installed || a.Status != "ready" && a.Status != "warning" {
 			continue
 		}
 		if a.AuthStatus != "" && a.AuthStatus != "authenticated" {

@@ -45,7 +45,8 @@ func TestResolveT3Target(t *testing.T) {
 		"expired link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].ExpiresAt = now }, StatusImpossible, ""},
 		"limited link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].Access = "read-only" }, StatusImpossible, ""},
 		"no shhwitch":             {func(_ *ResourceVector, h *Host) { h.Shhwitch = nil }, StatusUnavailable, ""},
-		"disconnected":            {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "disconnected" }, StatusUnavailable, ""},
+		"degraded":                {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "degraded" }, StatusEligible, primary},
+		"disconnected":            {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "disconnected" }, StatusImpossible, ""},
 		"empty accounts":          {func(r *ResourceVector, _ *Host) { r.T3.AccountsByHost = map[string]map[string][]string{"worker": {}} }, StatusImpossible, ""},
 		"standby only":            {func(_ *ResourceVector, h *Host) { h.Config.Accounts["claudeAgent"] = []string{"off"} }, StatusImpossible, ""},
 		"option mismatch":         {func(r *ResourceVector, _ *Host) { r.T3.Requirements[0].OptionValue = "low" }, StatusImpossible, ""},
@@ -65,7 +66,7 @@ func TestResolveT3Target(t *testing.T) {
 			h.Shhwitch = &telemetry.ShhwitchHostHealth{Pools: map[string][]telemetry.ShhwitchPoolAccount{"claudeAgent": {
 				{InstanceID: "first", Installed: true, Enabled: true, Status: "warning", Models: models},
 				{InstanceID: "second", Installed: true, Enabled: true, Status: "ready", AuthStatus: "authenticated", Models: models},
-				{InstanceID: "off", Installed: true},
+				{InstanceID: "off", Enabled: false, Installed: false, Status: "disabled", AuthStatus: ""},
 			}}}
 			req := ResourceVector{T3: &T3Requirements{ControllerHost: "controller", ControllerEnvironmentID: "ctrl", Repo: "Org/Repo", CheckoutDir: "repo",
 				Requirements: []ModelRequirement{{DriverKind: "claudeAgent", Model: "opus", Match: "opus-family", OptionID: "effort", OptionValue: "high"}}}}

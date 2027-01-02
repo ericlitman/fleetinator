@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -150,6 +151,8 @@ func TestTierOrdering(t *testing.T) {
 
 func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	const slotCap = true
+	t3 := ResourceVector{T3: &T3Requirements{ControllerHost: "studio2", ControllerEnvironmentID: "ctrl", Repo: "org/repo",
+		Requirements: []ModelRequirement{{DriverKind: "codex", Model: "model"}}}}
 	sim := func(running, reserved int) *telemetry.SimlockStatus {
 		return &telemetry.SimlockStatus{Running: running, Reserved: reserved, MaxRunning: 10}
 	}
@@ -166,9 +169,17 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		slotCap bool
 		queue   bool
 	}{
-		"healthy":                        {},
-		"missing T3":                     {req: ResourceVector{T3: &T3Requirements{}}, reason: "T3 telemetry"},
-		"stale":                          {mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
+		"healthy":          {},
+		"missing T3":       {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3 = nil }, reason: "T3 telemetry is missing"},
+		"stale T3":         {queue: true, req: t3, mutate: func(h *Host) { h.Report.T3.SampledAt = h.Now.Add(-time.Minute) }, reason: "T3 telemetry is stale"},
+		"stale controller": {queue: true, req: t3, mutate: func(h *Host) { h.ControllerFreshness = telemetry.FreshnessStale }, reason: "controller telemetry"},
+		"controller in grace": {queue: true, req: t3, mutate: func(h *Host) {
+			h.InStartupGrace, h.ControllerFreshness, h.ControllerT3 = true, telemetry.FreshnessMissing, nil
+		}, reason: "controller telemetry"},
+		"missing shhwitch":               {queue: true, req: t3, reason: "shhwitch unavailable"},
+		"disconnected":                   {req: t3, mutate: func(h *Host) { h.Shhwitch = &telemetry.ShhwitchHostHealth{State: "disconnected"} }, reason: "shhwitch"},
+		"stale":                          {queue: true, mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
+		"silent":                         {mutate: func(h *Host) { h.Freshness = telemetry.FreshnessSilent }, reason: "telemetry is silent"},
 		"missing":                        {mutate: func(h *Host) { h.Freshness, h.Report = telemetry.FreshnessMissing, nil }, reason: "telemetry is missing"},
 		"drained":                        {queue: true, mutate: func(h *Host) { h.Drained = true }, reason: "drained"},
 		"unknown work":                   {queue: true, mutate: func(h *Host) { h.Allocations = []Allocation{{Unknown: true}} }, reason: "unknown state"},
@@ -221,6 +232,14 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, other := idleHost("mac-1", "darwin", 2000, 20000), idleHost("mac-2", "darwin", 4000, 40000)
+			if tc.req.T3 != nil {
+				h.Now = time.Unix(1800000000, 0)
+				h.Config.EnvironmentID = "env"
+				h.Config.Accounts = map[string][]string{"codex": {"direct"}}
+				h.Report.T3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "env", Projects: []telemetry.T3Project{{CanonicalKey: "github.com/org/repo", WorkspaceRoot: "/repo"}}}
+				h.ControllerFreshness = telemetry.FreshnessFresh
+				h.ControllerT3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "ctrl", Links: []telemetry.T3Link{{EnvironmentID: "env", Access: "full-access", ExpiresAt: h.Now.Add(time.Hour)}}}
+			}
 			if tc.mutate != nil {
 				tc.mutate(&h)
 			}

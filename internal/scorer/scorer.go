@@ -111,7 +111,7 @@ const (
 )
 
 type Candidate struct {
-	waitingOnLoad bool
+	queueRetained bool
 	Host          string          `json:"host"`
 	Status        CandidateStatus `json:"status"`
 	Reason        string          `json:"reason,omitempty"`
@@ -171,7 +171,7 @@ func Pick(req ResourceVector, hosts []Host) Decision {
 	case len(d.Candidates) > 0 && d.Candidates[0].Status == StatusEligible:
 		best := d.Candidates[0]
 		d.Outcome, d.Host, d.SlotIndex, d.Score = OutcomePlaced, best.Host, best.SlotIndex, best.Score
-	case awaitingFirstReport, req.RetainedHost != "" && (d.Candidates[0].Status == StatusHeld || d.Candidates[0].Status == StatusFull || d.Candidates[0].waitingOnLoad):
+	case awaitingFirstReport, req.RetainedHost != "" && (d.Candidates[0].Status == StatusHeld || d.Candidates[0].Status == StatusFull || d.Candidates[0].queueRetained):
 		d.Outcome, d.Reason = OutcomeQueued, reasons(d.Candidates)
 	case req.RetainedHost != "":
 		d.Outcome, d.Reason = OutcomeRetainedHostUnreachable, reasons(d.Candidates)
@@ -213,16 +213,18 @@ func evaluate(req ResourceVector, h Host) Candidate {
 	}
 	if reason := unhealthyReason(req, h); reason != "" {
 		c.Status, c.Reason = StatusUnavailable, reason
+		c.queueRetained = h.Freshness == telemetry.FreshnessStale
 		return c
 	}
 	if req.T3 != nil {
 		_, c.Status, c.Reason = ResolveT3Target(req, h)
 		if c.Status != StatusEligible {
+			c.queueRetained = c.Status == StatusUnavailable
 			return c
 		}
 	}
 	if reason := loadReason(req, h); reason != "" {
-		c.Status, c.Reason, c.waitingOnLoad = StatusUnavailable, reason, true
+		c.Status, c.Reason, c.queueRetained = StatusUnavailable, reason, true
 		return c
 	}
 	slotIndex, reason := freeSlot(req, h)
