@@ -1,0 +1,6 @@
+[Unit]
+Description=Unfret Linux sandboxes
+
+[Slice]
+MemoryAccounting=yes
+TasksAccounting=yes

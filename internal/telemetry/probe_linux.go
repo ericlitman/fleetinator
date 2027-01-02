@@ -44,7 +44,7 @@ func (c *Collector) collectOS(ctx context.Context, rep *HostReport) {
 		home, _ := os.UserHomeDir()
 		var a, b unix.Stat_t
 		if unix.Stat(home, &a) != nil || unix.Stat(CISlotsDir, &b) != nil || a.Dev != b.Dev {
-			volumes := collectDisks([]string{CISlotsDir})
+			volumes := CollectDisks([]string{CISlotsDir})
 			if len(volumes) == 0 {
 				rep.Disks = nil
 			} else {

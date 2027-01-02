@@ -186,9 +186,19 @@ On x11, configure noninteractive Git and `gh` access to `ericlitman/fleetinator`
 
 macOS setup skips locked slots. For a stuck slot, drain first and check `/Volumes/CI/slots/<k>/runner.log`, the desktop session and the CI mount. Restore the session or mount and restart the agent. Leave slot locks and boot records intact.
 
-After accounting for assigned and queued CI jobs, the server reserves one available slot for each idle scale set with an open session. Sets take turns when slots are scarce. Ordinary reservations take priority over extra offers and offers for sets that already have work.
+After accounting for assigned and queued CI jobs, the server reserves one available slot for each idle scale set with an open session. Sets take turns when slots are scarce. A cloud-overflow or retained-host reservation can displace an idle offer once the lower advertised capacity takes effect. Ordinary reservations take priority over extra offers and offers for sets that already have work.
 
 With `--webhook-listen`, the server also accepts signed `workflow_job` webhooks at `/fleetinator/github/webhook`, which give matching sets first turn and share any remaining slots among them. Set the secret in `FLEETINATOR_GH_WEBHOOK_SECRET`.
+
+## Run Unfret Linux sandboxes
+
+On a drained x86_64 CI host with Docker, jq, zstd, e2fsprogs and util-linux, run `sudo ops/linux/setup-unfret.sh "$USER"`. The script installs gVisor 20261221.0, restarts Docker when its configuration changes, and lets the agent run `fleetinator-sandbox-volume.sh` as root through `sudo`. The agent needs Docker access. Load the runner image locally as `unfret-linux:<rev>` for template `unfret-linux@<rev>`. The agent never pulls runner images.
+
+Keep the CI listener and `agentUrl` above. Add `runsc` to the host's `capabilities` and set `ciSlots.unfret-linux` to `capacityUnits` (4 on bee101, 3 on each bee10-32gb host). Restart the agent and server. Check `runscReady` in `/v1/status` before undraining. The agent checks volume access and runs a canary container once at startup, so after you correct a `runscError`, restart it.
+
+A sandbox can write `resources.disk` GiB under `/home/node/unfret`, `/tmp` and `/var/tmp`. `/run/unfret`, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only. Writes elsewhere go to an overlay in memory and count against its memory limit. Placement requires free space for the whole volume above the disk floor. When a container exits, the agent deletes its volume and frees its slot.
+
+Use the operator bearer token for `/v1/instances` and the same token as `X-Agent37-Key` for `/v1/instances/{id}/preview/`. Sandboxes start with egress denied. An allowlist enables HTTPS CONNECT through the runner's loopback proxy. Each tunnel must open with a TLS ClientHello whose server name matches the CONNECT host. Every policy change closes existing connections, and the policy survives an agent restart. `exec` returns at most the first 1 MiB each of stdout and stderr. A create response with `status: "overflow"` directs the caller to Agent37.
 
 ## Back up and restore
 

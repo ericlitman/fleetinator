@@ -39,6 +39,7 @@ type Agent struct {
 	t3        *telemetry.T3Report
 	holders   []telemetry.SlotHolder
 	checks    []telemetry.T3RunCheck
+	sandboxes func(context.Context, *telemetry.HostReport)
 	workers   func(context.Context) []telemetry.WorkerReport
 	cfg       Config
 	endpoint  string
@@ -149,6 +150,9 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 		rep.CISupervised = true
 		rep.Workers = a.workers(ctx)
 	}
+	if a.sandboxes != nil {
+		a.sandboxes(ctx, &rep)
+	}
 	return rep, a.postReport(ctx, rep)
 }
 
@@ -168,9 +172,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	srv := http.Server{Handler: handler, ReadHeaderTimeout: ReportInterval, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+	a.sandboxRoutes(run, mux)
+	srv := http.Server{Handler: mux, ReadHeaderTimeout: ReportInterval, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
 	go func() {
 		_ = a.report(run)
 		_ = srv.Close()

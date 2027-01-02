@@ -41,7 +41,7 @@ func (c *Collector) Collect(ctx context.Context) HostReport {
 		Arch:      runtime.GOARCH,
 		SampledAt: time.Now().UTC(),
 		CPUCores:  runtime.NumCPU(),
-		Disks:     collectDisks(volumes),
+		Disks:     CollectDisks(volumes),
 	}
 	c.collectOS(ctx, &rep)
 	holders, err := ProbeHeavySlots(filepath.Join(home, ".cache", "heavy-run-turn"))
@@ -75,7 +75,7 @@ func isMountpoint(path string) bool {
 	return unix.Stat(path, &st) == nil && unix.Stat(filepath.Dir(path), &parent) == nil && st.Dev != parent.Dev
 }
 
-func collectDisks(paths []string) []DiskVolume {
+func CollectDisks(paths []string) []DiskVolume {
 	var vols []DiskVolume
 	for _, p := range paths {
 		var st unix.Statfs_t

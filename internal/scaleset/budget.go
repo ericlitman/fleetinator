@@ -102,14 +102,15 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 	target := make([]int, len(sets))
 	chosen := make([][]slot, len(sets))
 	next := m.cursor
-	var ci, waitingOrdinary []allocator.Request
+	var ci, ordinary []allocator.Request
 	for _, r := range pending {
 		if _, ok := queued[r.ID]; ok {
 			ci = append(ci, r)
 		} else {
-			waitingOrdinary = append(waitingOrdinary, r)
+			ordinary = append(ordinary, r)
 		}
 	}
+	waiting := ordinary
 	place := func(i int, assigned bool) bool {
 		s := m.sets[i]
 		req := s.cfg.request(s.id)
@@ -124,7 +125,7 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 		var sole map[string][]int
 		if len(d.Candidates) > 1 && d.Candidates[1].Status == scorer.StatusEligible {
 			priority, extra := m.unplaced(sets, target, i)
-			sole = allocator.SoleHosts(hosts, priority, waitingOrdinary, extra)
+			sole = allocator.SoleHosts(hosts, priority, waiting, extra)
 		}
 		var lease string
 		for _, c := range d.Candidates {
@@ -144,7 +145,9 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 				}
 			}
 		}
-		allocator.Allocate(&hosts[byName[d.Host]], req.Resources, d.SlotIndex, now)
+		h := &hosts[byName[d.Host]]
+		allocator.Allocate(h, req.Resources, d.SlotIndex, now)
+		h.Allocations[len(h.Allocations)-1].Offered = !assigned
 		target[i]++
 		if assigned {
 			chosen[i] = append(chosen[i], slot{d.Host, d.SlotIndex})
@@ -203,10 +206,26 @@ func (m *Manager) budget(hosts []scorer.Host, rows [][]store.CIRunner, sets []de
 			}
 		}
 	}
+	waiting = nil
+	reserved := make(map[string]bool)
+	withoutProbes, _ := allocator.Plan(ordinary, hosts, now, m.agingRate)
+	for _, q := range withoutProbes {
+		if q.Decision.Outcome != scorer.OutcomePlaced || !q.Request.Resources.Yields() {
+			waiting = append(waiting, q.Request)
+			continue
+		}
+		h := &hosts[byName[q.Decision.Host]]
+		allocator.Allocate(h, q.Request.Resources, q.Decision.SlotIndex, now)
+		h.Allocations[len(h.Allocations)-1].LeaseID = q.Request.ID
+		reserved[q.Request.ID] = true
+	}
 	probes(true)
-	queue, hosts := allocator.Plan(waitingOrdinary, hosts, now, m.agingRate)
+	for i := range hosts {
+		hosts[i].Allocations = slices.DeleteFunc(hosts[i].Allocations, func(a scorer.Allocation) bool { return reserved[a.LeaseID] })
+	}
+	queue, hosts := allocator.Plan(ordinary, hosts, now, m.agingRate)
 	p.Queue = append(p.Queue, queue...)
-	waitingOrdinary = nil
+	waiting = nil
 	probes(false)
 	for more := true; more; {
 		more = false

@@ -4,6 +4,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ericlitman/fleetinator/internal/allocator"
 	"github.com/ericlitman/fleetinator/internal/registry"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
@@ -153,6 +156,93 @@ func TestPriorityIsBounded(t *testing.T) {
 		if _, err := req.Normalize(); (err == nil) != ok {
 			t.Errorf("priority %d: expected ok=%v, got %v", priority, ok, err)
 		}
+	}
+}
+
+func TestIdleOfferYields(t *testing.T) {
+	overflow := scorer.ResourceVector{CPUCores: 16, Overflow: "cloud"}
+	for _, tc := range []struct {
+		name    string
+		offered bool
+		units   int
+		req     scorer.ResourceVector
+		want    scorer.Outcome
+		later   scorer.Outcome
+	}{
+		{"whole host behind a small offer", true, 4, overflow, scorer.OutcomeQueued, scorer.OutcomeQueued},
+		{"last capacity unit", true, 1, overflow, scorer.OutcomeQueued, scorer.OutcomeQueued},
+		{"retained host", true, 4, scorer.ResourceVector{CPUCores: 16, RetainedHost: "linux-1"}, scorer.OutcomeQueued, scorer.OutcomeQueued},
+		{"busy fleet", false, 4, overflow, scorer.OutcomeOverflowCloud, scorer.OutcomePlaced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := func() time.Time { return testNow }
+			fleet := func() []scorer.Host {
+				hosts := testFleet("boot-1")()[:1]
+				hosts[0].Config.CapacityUnits = tc.units
+				hosts[0].Config.Capabilities = []string{"fleetinator-ci"}
+				hosts[0].Report.CISupervised = true
+				return hosts
+			}
+			newStore := func() *Store { return openStore(t, filepath.Join(privateTempDir(t), "fleet.db")) }
+			occupy := func(st *Store) {
+				if !tc.offered {
+					busy := ciRequest("busy")
+					busy.WorkloadKind, busy.BasePriority = "ci", 3
+					req, err := busy.Normalize()
+					if err == nil {
+						_, _, err = st.Reserve(ctx, req, now, fleet, testAgingRate)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				rows, err := st.OfferCI(ctx, testNow, fleet, func(_ []CIRunner, hosts []scorer.Host, _ []allocator.Request) CIPlan {
+					offer := CIRequest{ScaleSetName: "set", ScaleSetID: 1, Resources: scorer.ResourceVector{WorkloadKind: "ci", SlotKind: "ci-linux", CPUCores: 1, RequiredCapabilities: []string{"fleetinator-ci"}}}
+					offer.Decision = scorer.Pick(offer.Resources, hosts)
+					return CIPlan{Offers: []CIRequest{offer}}
+				})
+				if err != nil || len(rows) != 1 || rows[0].State != "offered" {
+					t.Fatalf("offer: %+v %v", rows, err)
+				}
+			}
+			tc.req.WorkloadKind = "review"
+
+			st := newStore()
+			occupy(st)
+			preview, err := st.Preview(ctx, tc.req, now, fleet, testAgingRate)
+			if err != nil || preview.Outcome != tc.want {
+				t.Errorf("preview: %s (%s) %v, want %s", preview.Outcome, preview.Reason, err, tc.want)
+			}
+
+			insert := func(key string, priority int, resources scorer.ResourceVector) string {
+				req, err := (ReservationRequest{IdempotencyKey: key, BasePriority: priority, ResourceVector: resources}).Normalize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := json.Marshal(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.inTx(ctx, func(tx *sql.Tx) error {
+					return insertReservation(ctx, tx, key, req, data, testNow.UnixNano())
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return key
+			}
+			insert("review", 1, tc.req)
+			insert("later", 5, scorer.ResourceVector{WorkloadKind: "ordinary", CPUCores: 1})
+			if err := st.Dispatch(ctx, now, fleet, testAgingRate); err != nil {
+				t.Fatal(err)
+			}
+			for id, want := range map[string]scorer.Outcome{"review": tc.want, "later": tc.later} {
+				if res, err := st.Reservation(ctx, id); err != nil || res.Outcome != want {
+					t.Errorf("%s: %s (%s) %v, want %s", id, res.Outcome, res.Reason, err, want)
+				}
+			}
+		})
 	}
 }
 

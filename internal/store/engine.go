@@ -57,10 +57,12 @@ const (
 )
 
 type ReservationRequest struct {
-	IdempotencyKey string    `json:"idempotencyKey"`
-	BasePriority   int       `json:"basePriority"`
-	Lifecycle      Lifecycle `json:"lifecycle,omitempty"`
-	WorktreePath   string    `json:"worktreePath,omitempty"`
+	Template       string            `json:"template,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	IdempotencyKey string            `json:"idempotencyKey"`
+	BasePriority   int               `json:"basePriority"`
+	Lifecycle      Lifecycle         `json:"lifecycle,omitempty"`
+	WorktreePath   string            `json:"worktreePath,omitempty"`
 	scorer.ResourceVector
 }
 
@@ -115,6 +117,7 @@ type Reservation struct {
 	AssignmentID   string         `json:"assignmentId,omitempty"`
 	WorkerID       string         `json:"workerId,omitempty"`
 	WorkerState    WorkerState    `json:"workerState,omitempty"`
+	BootID         string         `json:"bootId,omitempty"`
 	WorktreePath   string         `json:"worktreePath,omitempty"`
 	CPUCores       float64        `json:"cpuCores"`
 	MemGB          float64        `json:"memGb"`
@@ -356,6 +359,7 @@ func (s *Store) planPending(requests []allocator.Request, pending map[string]pen
 		}
 		h := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == best.Host })
 		allocator.Allocate(&hosts[h], probe.Resources, best.SlotIndex, now)
+		hosts[h].Allocations[len(hosts[h].Allocations)-1].Offered = true
 	}
 	queue, hosts := allocator.Plan(ordinary, hosts, now, agingRate)
 	return append(plan, queue...), hosts
@@ -507,11 +511,13 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	}
 	allocations, err := queryAll(ctx, q, func(rows *sql.Rows) (a hostAllocation, err error) {
 		var grantedAt int64
-		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.NeedsSimulator, &a.Unknown, &grantedAt, &a.PendingSample)
+		err = rows.Scan(&a.host, &a.LeaseID, &a.SlotKind, &a.SlotIndex, &a.CPUCores, &a.MemGB, &a.DiskGB, &a.Volume, &a.NeedsSimulator, &a.Unknown, &grantedAt, &a.PendingSample, &a.Offered)
 		a.GrantedAt = fromNanos(grantedAt)
 		return a, err
-	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb, r.needs_simulator, r.state = 'unknown', a.created_at,
-		COALESCE(c.state IN ('offered','issuing','starting'), 0)
+	}, `SELECT r.host, r.lease_id, r.slot_kind, r.slot_index, r.cpu_cores, r.mem_gb,
+		COALESCE(json_extract(r.request_hash, '$.diskGb'), 0), COALESCE(json_extract(r.request_hash, '$.requiredVolume'), ''),
+		r.needs_simulator, r.state = 'unknown', a.created_at,
+		COALESCE(c.state IN ('offered','issuing','starting'), r.slot_kind = 'unfret-linux' AND r.state = 'granted'), COALESCE(c.state = 'offered', 0)
 		FROM reservations r JOIN assignments a ON a.reservation_id = r.id
 		LEFT JOIN ci_runners c ON c.worker_id = r.worker_id
 		WHERE r.state IN ('granted', 'active', 'unknown')`)
@@ -555,7 +561,7 @@ func (s *Store) Preview(ctx context.Context, req scorer.ResourceVector, now func
 			return err
 		}
 		_, hosts = s.planPending(requests, pending, hosts, now(), agingRate, allocator.Request{Resources: req})
-		d = scorer.Pick(req, hosts)
+		d, _ = allocator.Pick(req, hosts)
 		return nil
 	})
 	return d, err
@@ -572,7 +578,7 @@ func loadReservation(ctx context.Context, q querier, id string) (Reservation, er
 		createdAt, updatedAt int64
 	)
 	err := q.QueryRowContext(ctx, `SELECT r.id, r.idempotency_key, r.workload_kind, r.base_priority, r.state, d.outcome, d.reason,
-			r.host, r.slot_kind, r.slot_index, r.lease_id, COALESCE(a.id, ''), COALESCE(w.id, ''), COALESCE(w.state, ''),
+			r.host, r.slot_kind, r.slot_index, r.lease_id, COALESCE(a.id, ''), COALESCE(w.id, ''), COALESCE(w.state, ''), COALESCE(w.boot_id, ''),
 			r.worktree_path, r.cpu_cores, r.mem_gb, r.expires_at, r.created_at, r.updated_at
 		FROM reservations r
 		JOIN placement_decisions d ON d.id = (
@@ -580,7 +586,7 @@ func loadReservation(ctx context.Context, q querier, id string) (Reservation, er
 		LEFT JOIN assignments a ON a.reservation_id = r.id
 		LEFT JOIN workers w ON w.id = r.worker_id
 		WHERE r.id = ?`, id).Scan(&r.ID, &r.IdempotencyKey, &r.WorkloadKind, &r.BasePriority, &r.State, &r.Outcome, &r.Reason,
-		&r.Host, &r.SlotKind, &r.SlotIndex, &r.LeaseID, &r.AssignmentID, &r.WorkerID, &r.WorkerState,
+		&r.Host, &r.SlotKind, &r.SlotIndex, &r.LeaseID, &r.AssignmentID, &r.WorkerID, &r.WorkerState, &r.BootID,
 		&r.WorktreePath, &r.CPUCores, &r.MemGB, &expiresAt, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, fmt.Errorf("reservation %q: %w", id, ErrNotFound)

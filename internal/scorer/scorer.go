@@ -28,6 +28,7 @@ type ResourceVector struct {
 	WorkloadKind         string          `json:"workloadKind"`
 	CPUCores             float64         `json:"cpuCores"`
 	MemGB                float64         `json:"memGb"`
+	DiskGB               int             `json:"diskGb,omitempty"`
 	SlotKind             string          `json:"slotKind,omitempty"`
 	SimUser              string          `json:"simUser,omitempty"`
 	NeedsSimulator       bool            `json:"needsSimulator,omitempty"`
@@ -44,7 +45,7 @@ func (r ResourceVector) Validate() error {
 	if r.WorkloadKind == "" {
 		return errors.New("workloadKind is required")
 	}
-	for name, v := range map[string]float64{"cpuCores": r.CPUCores, "memGb": r.MemGB} {
+	for name, v := range map[string]float64{"cpuCores": r.CPUCores, "memGb": r.MemGB, "diskGb": float64(r.DiskGB)} {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			return fmt.Errorf("%s must be a finite number >= 0", name)
 		}
@@ -66,12 +67,19 @@ type Allocation struct {
 	SlotIndex      int
 	CPUCores       float64
 	MemGB          float64
+	DiskGB         int
+	Volume         string
 	NeedsSimulator bool
 	Unknown        bool
 	GrantedAt      time.Time
 	// PendingSample marks an allocation granted no earlier than the server received the host's report, so the report does not show its use.
 	PendingSample bool
+	// Offered marks an unlaunched CI offer.
+	Offered bool
 }
+
+// Yields reports whether idle CI offers give way to the request: it cannot wait for capacity.
+func (r ResourceVector) Yields() bool { return r.Overflow == OverflowCloud || r.RetainedHost != "" }
 
 type Host struct {
 	Shhwitch            *telemetry.ShhwitchHostHealth
@@ -316,6 +324,8 @@ func unhealthyReason(req ResourceVector, h Host) string {
 	}
 	rep := h.Report
 	switch {
+	case slices.Contains(req.RequiredCapabilities, "runsc") && (!rep.RunscReady || rep.RunscError != ""):
+		return "runsc is not ready"
 	case slices.Contains(req.RequiredCapabilities, "fleetinator-ci") && !rep.CISupervised:
 		return "CI supervision is disabled"
 	case h.Config.OS == "linux" && rep.DockerError != "" && slices.Contains(req.RequiredCapabilities, "containers"):
@@ -377,8 +387,17 @@ func loadReason(req ResourceVector, h Host) string {
 		floor = *h.Config.HeavyRunMinFreeGB
 	}
 	for _, d := range h.Report.Disks {
-		if (req.RequiredVolume == "" || d.Path == req.RequiredVolume) && d.FreeGB < float64(floor) {
-			return fmt.Sprintf("disk %s has %.1f GiB free, below the %d GiB floor", d.Path, d.FreeGB, floor)
+		if req.RequiredVolume != "" && d.Path != req.RequiredVolume {
+			continue
+		}
+		claimed := req.DiskGB
+		for _, a := range h.Allocations {
+			if a.PendingSample && (a.Volume == "" || a.Volume == d.Path) {
+				claimed += a.DiskGB
+			}
+		}
+		if d.FreeGB-float64(claimed) < float64(floor) {
+			return fmt.Sprintf("disk %s has %.1f GiB free, below the %d GiB floor plus %d GiB of new volumes", d.Path, d.FreeGB, floor, claimed)
 		}
 	}
 	return ""
