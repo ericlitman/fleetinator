@@ -52,6 +52,7 @@ type Server struct {
 	startedAt time.Time
 	reg       registry.Registry
 	tokens    map[string]string
+	creating  sync.Map
 }
 
 func New(cfg Config, st *store.Store, cache *telemetry.Cache) (*Server, error) {
@@ -271,6 +272,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	previous, _ := s.cache.Get(host)
 	if !s.cache.Put(*report) {
 		s.cfg.Logger.Warn("ignored telemetry sampled before the cached report", "host", host, "sampledAt", report.SampledAt)
 		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "host": host, "stale": true})
@@ -288,8 +290,8 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if released > 0 {
 		s.cfg.Logger.Warn("released workers from before a host reboot", "host", host, "count", released)
 	}
-	if len(report.Sandboxes) > 0 {
-		if err := s.observeSandboxes(r.Context(), *report); err != nil {
+	if report.RunscReady || len(report.Sandboxes) > 0 {
+		if err := s.observeSandboxes(r.Context(), *report, previous.ReceivedAt); err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
@@ -314,6 +316,9 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RunHTTP(ctx context.Context, addr string) error {
+	if err := s.store.ReleasePendingInstances(ctx, s.cfg.Now()); err != nil {
+		return err
+	}
 	if s.ci == nil {
 		if err := s.store.WithdrawCI(ctx, func(store.CIRunner) bool { return false }, s.cfg.Now()); err != nil {
 			return err

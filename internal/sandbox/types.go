@@ -6,6 +6,9 @@ import (
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
 
+// VolumeRoot holds the disk images of a host's sandboxes. Hosts report it as a disk volume.
+const VolumeRoot = "/home/fleetinator-sandboxes"
+
 var ID = regexp.MustCompile(`^rsv-[a-z0-9]+$`)
 var Template = regexp.MustCompile(`^unfret-linux[@:][a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 

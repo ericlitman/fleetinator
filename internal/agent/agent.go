@@ -39,7 +39,7 @@ type Agent struct {
 	t3        *telemetry.T3Report
 	holders   []telemetry.SlotHolder
 	checks    []telemetry.T3RunCheck
-	sandboxes func(*telemetry.HostReport)
+	sandboxes func(context.Context, *telemetry.HostReport)
 	workers   func(context.Context) []telemetry.WorkerReport
 	cfg       Config
 	endpoint  string
@@ -151,7 +151,7 @@ func (a *Agent) SendOnce(ctx context.Context) (telemetry.HostReport, error) {
 		rep.Workers = a.workers(ctx)
 	}
 	if a.sandboxes != nil {
-		a.sandboxes(&rep)
+		a.sandboxes(ctx, &rep)
 	}
 	return rep, a.postReport(ctx, rep)
 }

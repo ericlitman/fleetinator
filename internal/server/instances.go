@@ -80,8 +80,12 @@ func (s *Server) deleteSandbox(ctx context.Context, host, id string) error {
 	return nil
 }
 
-func (s *Server) observeSandboxes(ctx context.Context, report telemetry.HostReport) error {
-	orphans, err := s.store.ObserveSandboxes(ctx, report, s.cfg.Now())
+func (s *Server) observeSandboxes(ctx context.Context, report telemetry.HostReport, previousReport time.Time) error {
+	creating := func(key string) bool {
+		_, ok := s.creating.Load(key)
+		return ok
+	}
+	orphans, err := s.store.ObserveSandboxes(ctx, report, previousReport, creating, s.cfg.Now())
 	if err != nil {
 		return err
 	}
@@ -122,9 +126,9 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 	req, err := (store.ReservationRequest{
 		IdempotencyKey: fmt.Sprintf("unfret-linux:%s:%d:%s", owner, size.Disk, uuid.NewString()),
 		BasePriority:   1, Lifecycle: store.LifecycleWorkerBacked,
-		Template: body.Template, Metadata: body.Metadata, DiskGB: size.Disk,
+		Template: body.Template, Metadata: body.Metadata,
 		ResourceVector: scorer.ResourceVector{WorkloadKind: "unfret-linux", SlotKind: "unfret-linux", OS: "linux",
-			RequiredCapabilities: []string{"containers", "runsc"}, CPUCores: size.CPU, MemGB: size.Memory, Overflow: scorer.OverflowCloud},
+			RequiredCapabilities: []string{"containers", "runsc"}, CPUCores: size.CPU, MemGB: size.Memory, DiskGB: size.Disk, RequiredVolume: sandbox.VolumeRoot, Overflow: scorer.OverflowCloud},
 	}).Normalize()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -132,6 +136,8 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	ctx := r.Context()
+	s.creating.Store(req.IdempotencyKey, true)
+	defer s.creating.Delete(req.IdempotencyKey)
 	res, _, err := s.store.Reserve(ctx, req, s.cfg.Now, s.fleet, s.cfg.AgingRate)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -168,10 +174,9 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 		overflow(w, res.Reason)
 		return
 	}
-	rec, _ := s.cache.Get(res.Host)
 	box := sandbox.Create{
 		SandboxReport: telemetry.SandboxReport{ID: strings.ReplaceAll(id, "_", "-"), WorkerIdentity: telemetry.WorkerIdentity{
-			Host: res.Host, WorkerID: res.WorkerID, LeaseID: res.LeaseID, SlotIndex: res.SlotIndex, BootID: rec.Report.BootID}},
+			Host: res.Host, WorkerID: res.WorkerID, LeaseID: res.LeaseID, SlotIndex: res.SlotIndex, BootID: res.BootID}},
 		Template: req.Template, CPU: size.CPU, Memory: size.Memory, DiskGB: size.Disk,
 	}
 	data, err := json.Marshal(box)
@@ -179,16 +184,38 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	resp, err := s.callSandbox(ctx, res.Host, http.MethodPost, bytes.NewReader(data))
+	if ctx.Err() != nil {
+		return
+	}
+	refused, err := s.launchSandbox(ctx, box, data)
 	if err == nil {
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+		keep = true
+		writeJSON(w, http.StatusCreated, map[string]any{"id": box.ID, "status": "running", "metadata": body.Metadata})
+		return
+	}
+	s.cfg.Logger.Error("sandbox launch failed", "host", res.Host, "id", box.ID, "err", auth.SanitizeError(err))
+	if !refused {
+		if err := s.deleteSandbox(context.WithoutCancel(ctx), res.Host, box.ID); err != nil {
 			keep = true
-			writeJSON(w, http.StatusCreated, map[string]any{"id": box.ID, "status": "running", "metadata": body.Metadata})
-			return
+			s.cfg.Logger.Error("cannot remove sandbox after failed launch", "host", res.Host, "id", box.ID, "err", auth.SanitizeError(err))
 		}
 	}
 	overflow(w, "sandbox launch failed on "+res.Host)
+}
+
+func (s *Server) launchSandbox(ctx context.Context, box sandbox.Create, data []byte) (refused bool, err error) {
+	resp, err := s.callSandbox(ctx, box.Host, http.MethodPost, bytes.NewReader(data))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
+		return false, s.store.MarkInstanceRunning(context.WithoutCancel(ctx), box.WorkerID, s.cfg.Now())
+	case http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable:
+		refused = true
+	}
+	return refused, fmt.Errorf("agent create returned %d", resp.StatusCode)
 }
 
 func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
@@ -229,36 +256,51 @@ func (s *Server) instance(w http.ResponseWriter, r *http.Request) {
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Time{})
 		_ = rc.SetWriteDeadline(time.Time{})
+		ctx := r.Context()
 		op := "exec"
-		var input io.Reader = r.Body
 		deny := false
+		var body any
 		if r.Method == http.MethodPatch {
 			op = "network"
-			var body struct {
+			var patch struct {
 				Network *sandbox.Policy `json:"network"`
 			}
-			if !decodeStrictBody(w, r, &body) {
+			if !decodeStrictBody(w, r, &patch) {
 				return
 			}
-			if body.Network == nil {
+			if patch.Network == nil {
 				writeError(w, http.StatusBadRequest, "missing network policy")
 				return
 			}
-			deny = len(body.Network.Allow) == 0
-			data, err := json.Marshal(body)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "invalid network policy")
+			body = patch
+			if deny = len(patch.Network.Allow) == 0; deny {
+				ctx = context.WithoutCancel(ctx)
+			}
+		} else {
+			var command struct {
+				Command string `json:"command"`
+			}
+			if !decodeStrictBody(w, r, &command) {
 				return
 			}
-			input = bytes.NewReader(data)
+			if command.Command == "" {
+				writeError(w, http.StatusBadRequest, "missing command")
+				return
+			}
+			body = command
 		}
-		resp, err := s.callSandbox(r.Context(), box.Host, r.Method, input, id, op)
+		data, err := json.Marshal(body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request")
+			return
+		}
+		resp, err := s.callSandbox(ctx, box.Host, r.Method, bytes.NewReader(data), id, op)
 		if err == nil {
 			defer func() { _ = resp.Body.Close() }()
 		}
 		if err != nil || deny && resp.StatusCode != http.StatusOK {
 			if deny {
-				if err := s.destroyInstance(context.WithoutCancel(r.Context()), box); err != nil {
+				if err := s.destroyInstance(ctx, box); err != nil {
 					s.cfg.Logger.Error("cannot destroy sandbox after egress revocation failed", "id", id, "err", auth.SanitizeError(err))
 				}
 			}
@@ -272,10 +314,10 @@ func (s *Server) instance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) destroyInstance(ctx context.Context, box store.Instance) error {
+	ctx = context.WithoutCancel(ctx)
 	if err := s.deleteSandbox(ctx, box.Host, box.ID); err != nil {
 		return err
 	}
-	ctx = context.WithoutCancel(ctx)
 	if _, err := s.store.ConfirmExit(ctx, box.WorkerID, s.cfg.Now()); err != nil {
 		return err
 	}
@@ -289,7 +331,8 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, box store.Insta
 		writeError(w, http.StatusBadGateway, "invalid agent")
 		return
 	}
-	target, err := url.Parse(endpoint)
+	_, path, _ := strings.Cut(r.URL.EscapedPath(), "/preview/")
+	target, err := url.Parse(endpoint + "/" + path)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "invalid agent URL")
 		return
@@ -300,10 +343,8 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, box store.Insta
 	proxy := httputil.ReverseProxy{
 		FlushInterval: -1, Transport: sandboxClient.Transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Path = "/" + r.PathValue("rest")
-			pr.Out.URL.RawPath = ""
-			pr.SetURL(target)
-			pr.Out.URL.RawQuery = r.URL.RawQuery
+			target.RawQuery = r.URL.RawQuery
+			pr.Out.URL, pr.Out.Host = target, ""
 			pr.Out.Header.Del("X-Agent37-Key")
 			pr.Out.Header.Set("Authorization", "Bearer "+s.tokens[box.Host])
 		},

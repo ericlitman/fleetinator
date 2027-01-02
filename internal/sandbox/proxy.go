@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Policy struct {
@@ -95,7 +98,7 @@ func publicAddresses(ips []net.IPAddr) []netip.Addr {
 }
 
 func dialPublic(ctx context.Context, host string) (net.Conn, error) {
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host+".")
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +110,26 @@ func dialPublic(ctx context.Context, host string) (net.Conn, error) {
 		}
 	}
 	return nil, errors.New("no reachable public address")
+}
+
+var errHelloRead = errors.New("client hello read")
+
+type helloConn struct {
+	net.Conn
+	in io.Reader
+}
+
+func (c helloConn) Read(b []byte) (int, error) { return c.in.Read(b) }
+
+func (c helloConn) Write([]byte) (int, error) { return 0, errHelloRead }
+
+func readClientHello(client net.Conn, in io.Reader) (name string, read []byte) {
+	var buf bytes.Buffer
+	_ = tls.Server(helloConn{client, io.TeeReader(in, &buf)}, &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		name = hello.ServerName
+		return nil, errHelloRead
+	}}).Handshake()
+	return name, buf.Bytes()
 }
 
 type tunnel struct {
@@ -131,6 +154,7 @@ type Proxy struct {
 	server  http.Server
 	mu      sync.Mutex
 	policy  Policy
+	conns   map[net.Conn]struct{}
 	tunnels map[*tunnel]struct{}
 	dial    func(context.Context, string) (net.Conn, error)
 }
@@ -147,8 +171,9 @@ func ListenUnix(path string) (*Proxy, error) {
 		_ = l.Close()
 		return nil, err
 	}
-	p := &Proxy{tunnels: make(map[*tunnel]struct{}), dial: dialPublic}
-	p.server.Handler = p
+	p := &Proxy{conns: make(map[net.Conn]struct{}), tunnels: make(map[*tunnel]struct{}), dial: dialPublic}
+	p.server.Handler, p.server.ConnState = p, p.track
+	p.server.ReadHeaderTimeout, p.server.IdleTimeout = 5*time.Second, 30*time.Second
 	go func() { _ = p.server.Serve(l) }()
 	return p, nil
 }
@@ -157,11 +182,34 @@ func (p *Proxy) Close() error {
 	return errors.Join(p.SetPolicy(Policy{}), p.server.Close())
 }
 
+func (p *Proxy) track(c net.Conn, state http.ConnState) {
+	if state != http.StateNew && state != http.StateClosed {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case state == http.StateClosed:
+		delete(p.conns, c)
+	case len(p.policy.Allow) == 0:
+		_ = c.Close()
+	default:
+		p.conns[c] = struct{}{}
+	}
+}
+
+// SetPolicy replaces the policy and closes every open connection.
 func (p *Proxy) SetPolicy(policy Policy) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.policy = policy
 	var err error
+	for c := range p.conns {
+		if e := c.Close(); !errors.Is(e, net.ErrClosed) {
+			err = errors.Join(err, e)
+		}
+		delete(p.conns, c)
+	}
 	for t := range p.tunnels {
 		err = errors.Join(err, t.close())
 		delete(p.tunnels, t)
@@ -202,9 +250,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.client = client
+	delete(p.conns, client)
 	_, err = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	p.mu.Unlock()
 	if err != nil {
+		return
+	}
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	name, hello := readClientHello(client, rw.Reader)
+	_ = client.SetReadDeadline(time.Time{})
+	if !strings.EqualFold(name, host) {
+		return
+	}
+	if _, err := remote.Write(hello); err != nil {
 		return
 	}
 	go func() {

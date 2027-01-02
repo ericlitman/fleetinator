@@ -3,13 +3,18 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConnectHost(t *testing.T) {
@@ -111,4 +116,91 @@ func TestRevoke(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTunnelRequiresAllowedServerName(t *testing.T) {
+	for _, tc := range []struct {
+		name, serverName, raw string
+		relayed               bool
+	}{
+		{"allowed name", "Registry.Npmjs.org", "", true},
+		{"other name on the same address", "other.example", "", false},
+		{"no server name", "", "", false},
+		{"plain HTTP", "", "GET / HTTP/1.1\r\nHost: other.example\r\n\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, peer := net.Pipe()
+			path := filepath.Join(t.TempDir(), "egress.sock")
+			p, err := ListenUnix(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Close() }()
+			p.dial = func(context.Context, string) (net.Conn, error) { return remote, nil }
+			if err := p.SetPolicy(Policy{Allow: []string{"registry.npmjs.org"}}); err != nil {
+				t.Fatal(err)
+			}
+			c := dialProxy(t, path)
+			if _, err := io.WriteString(c, "CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			const established = "HTTP/1.1 200 Connection Established\r\n\r\n"
+			reply := make([]byte, len(established))
+			if _, err := io.ReadFull(c, reply); err != nil || string(reply) != established {
+				t.Fatalf("CONNECT: %q %v", reply, err)
+			}
+			go func() {
+				if tc.raw != "" {
+					_, _ = io.WriteString(c, tc.raw)
+					return
+				}
+				_ = tls.Client(c, &tls.Config{ServerName: tc.serverName, InsecureSkipVerify: true}).Handshake()
+			}()
+			name, relayed := readClientHello(peer, peer)
+			if (len(relayed) > 0) != tc.relayed || !strings.EqualFold(name, tc.serverName) && tc.relayed {
+				t.Errorf("relayed %d bytes with server name %q, want relayed=%t", len(relayed), name, tc.relayed)
+			}
+		})
+	}
+}
+
+func TestPolicyClosesIdleConnections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.sock")
+	p, err := ListenUnix(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	expectClosed := func(c net.Conn) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := c.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Error("idle connection stayed open")
+		}
+	}
+	expectClosed(dialProxy(t, path))
+	if err := p.SetPolicy(Policy{Allow: []string{"registry.npmjs.org"}}); err != nil {
+		t.Fatal(err)
+	}
+	c := dialProxy(t, path)
+	if _, err := io.WriteString(c, "CONNECT other.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CONNECT: %v %v", resp, err)
+	}
+	if err := p.SetPolicy(Policy{}); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(c)
+}
+
+func dialProxy(t *testing.T, path string) net.Conn {
+	t.Helper()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }

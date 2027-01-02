@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +27,14 @@ import (
 )
 
 const (
-	volumeRoot      = "/home/fleetinator-sandboxes"
+	volumeRoot      = sandbox.VolumeRoot
 	socketRoot      = "/run/fleetinator-unfret"
 	containerPrefix = "fleetinator-unfret-"
+	volumeHelper    = "/usr/local/libexec/fleetinator-sandbox-volume.sh"
+	canaryImage     = "alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+
+	maxExecBody   = 4 << 20
+	maxExecOutput = 1 << 20
 )
 
 type sandboxSupervisor struct {
@@ -43,22 +50,16 @@ type sandboxSupervisor struct {
 
 type linuxSandbox struct {
 	telemetry.SandboxReport
-	mu     sync.Mutex
-	lock   *SlotLock
-	proxy  *sandbox.Proxy
-	policy sandbox.Policy
+	settled bool
+	mu      sync.Mutex
+	lock    *SlotLock
+	proxy   *sandbox.Proxy
+	policy  sandbox.Policy
 }
 
 func (a *Agent) sandboxRoutes(ctx context.Context, mux *http.ServeMux) {
 	m := &sandboxSupervisor{agent: a, boxes: make(map[string]*linuxSandbox)}
-	a.sandboxes = func(rep *telemetry.HostReport) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		rep.RunscReady, rep.RunscError = m.ready, m.failure
-		for _, b := range m.boxes {
-			rep.Sandboxes = append(rep.Sandboxes, b.SandboxReport)
-		}
-	}
+	a.sandboxes = m.report
 	routes := http.NewServeMux()
 	routes.HandleFunc("POST /agent/v1/sandboxes", m.create)
 	routes.HandleFunc("GET /agent/v1/sandboxes/{id}", m.handle)
@@ -79,35 +80,71 @@ func (a *Agent) sandboxRoutes(ctx context.Context, mux *http.ServeMux) {
 	go m.start(ctx)
 }
 
-func (m *sandboxSupervisor) start(ctx context.Context) {
-	for ctx.Err() == nil {
-		var err error
-		if !m.adopted {
-			err = m.adopt(ctx)
-			m.mu.Lock()
-			m.adopted = err == nil
-			m.mu.Unlock()
-		}
-		if err == nil {
-			if e := exec.CommandContext(ctx, "docker", "run", "--rm", "--pull=never", "--runtime=runsc-unfret", "--network=none", "alpine:latest", "/bin/true").Run(); e != nil {
-				err = fmt.Errorf("runsc-unfret canary: %w", e)
-			}
-		}
-		m.mu.Lock()
-		m.ready = err == nil
-		m.failure = ""
-		if err != nil {
-			m.failure = err.Error()
-		}
-		m.mu.Unlock()
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(ReportInterval):
+func (m *sandboxSupervisor) report(ctx context.Context, rep *telemetry.HostReport) {
+	m.mu.Lock()
+	rep.RunscReady, rep.RunscError = m.ready, m.failure
+	var boxes []*linuxSandbox
+	for _, b := range m.boxes {
+		if b.settled {
+			boxes = append(boxes, b)
 		}
 	}
+	m.mu.Unlock()
+	if rep.RunscReady {
+		rep.Disks = append(rep.Disks, telemetry.CollectDisks([]string{volumeRoot})...)
+	}
+	if len(boxes) == 0 {
+		return
+	}
+	fail := func(err error) {
+		rep.RunscReady, rep.RunscError = false, err.Error()
+	}
+	out, err := exec.CommandContext(ctx, "docker", "ps", "--filter", "label=fleetinator.sandbox.id", "--format", `{{.Label "fleetinator.sandbox.id"}}`).Output()
+	if err != nil {
+		fail(fmt.Errorf("list running sandboxes: %w", err))
+		return
+	}
+	running := strings.Fields(string(out))
+	for _, b := range boxes {
+		if slices.Contains(running, b.ID) {
+			rep.Sandboxes = append(rep.Sandboxes, b.SandboxReport)
+			continue
+		}
+		b.mu.Lock()
+		if b.lock != nil {
+			if err := m.destroy(b); err != nil {
+				fail(fmt.Errorf("remove exited sandbox %s: %w", b.ID, err))
+			} else {
+				m.confirm(ctx, b)
+			}
+		}
+		b.mu.Unlock()
+	}
+}
+
+func (m *sandboxSupervisor) confirm(ctx context.Context, b *linuxSandbox) {
+	if err := m.agent.confirmExit(ctx, b.WorkerID); err != nil {
+		m.agent.log.Warn("confirm exit failed", "worker", b.WorkerID, "err", err)
+	}
+}
+
+func (m *sandboxSupervisor) start(ctx context.Context) {
+	if _, err := os.Lstat(socketRoot); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	err := m.adopt(ctx)
+	m.mu.Lock()
+	m.adopted = err == nil
+	m.mu.Unlock()
+	if err == nil {
+		err = canary(ctx)
+	}
+	m.mu.Lock()
+	m.ready = err == nil
+	if err != nil {
+		m.failure = err.Error()
+	}
+	m.mu.Unlock()
 	<-ctx.Done()
 	m.mu.Lock()
 	boxes := m.boxes
@@ -125,6 +162,16 @@ func (m *sandboxSupervisor) start(ctx context.Context) {
 		}
 		b.mu.Unlock()
 	}
+}
+
+func canary(ctx context.Context) error {
+	if err := exec.CommandContext(ctx, "sudo", "-n", volumeHelper, "check").Run(); err != nil {
+		return fmt.Errorf("sandbox volume helper: %w", err)
+	}
+	if err := exec.CommandContext(ctx, "docker", "run", "--rm", "--pull=never", "--runtime=runsc-unfret", "--network=none", canaryImage, "/bin/true").Run(); err != nil {
+		return fmt.Errorf("runsc-unfret canary: %w", err)
+	}
+	return nil
 }
 
 func (m *sandboxSupervisor) adopt(ctx context.Context) error {
@@ -171,24 +218,17 @@ func (m *sandboxSupervisor) adopt(ctx context.Context) error {
 			if err := b.remove(); err != nil {
 				return err
 			}
-			if err := m.agent.confirmExit(ctx, b.WorkerID); err != nil {
-				return err
-			}
-			continue
-		}
-		m.mu.Lock()
-		exists := m.boxes[b.ID] != nil
-		m.mu.Unlock()
-		if exists {
+			m.confirm(ctx, b)
 			continue
 		}
 		if err := m.claim(b); err != nil {
 			return err
 		}
-		if err := b.listen(); err != nil {
+		if err := errors.Join(b.listen(), b.loadPolicy()); err != nil {
 			_ = b.lock.Release()
 			return err
 		}
+		b.settled = true
 		m.mu.Lock()
 		m.boxes[b.ID] = b
 		m.mu.Unlock()
@@ -230,6 +270,35 @@ func (b *linuxSandbox) listen() error {
 	return err
 }
 
+func (b *linuxSandbox) policyPath() string { return filepath.Join(volumeRoot, b.ID, "policy.json") }
+
+func (b *linuxSandbox) loadPolicy() error {
+	data, err := os.ReadFile(b.policyPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &b.policy); err != nil {
+		return err
+	}
+	return b.proxy.SetPolicy(b.policy)
+}
+
+func (b *linuxSandbox) setPolicy(policy sandbox.Policy) error {
+	data, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	b.policy = policy
+	return errors.Join(
+		os.WriteFile(b.policyPath()+".tmp", data, 0600),
+		os.Rename(b.policyPath()+".tmp", b.policyPath()),
+		b.proxy.SetPolicy(policy),
+	)
+}
+
 func (b *linuxSandbox) launch(req sandbox.Create) error {
 	base := filepath.Join(volumeRoot, b.ID)
 	img, mnt := base+".img", filepath.Join(base, "mnt")
@@ -242,14 +311,8 @@ func (b *linuxSandbox) launch(req sandbox.Create) error {
 	if err := exec.Command("mkfs.ext4", "-q", "-F", "-m", "0", "-E", "nodiscard", img).Run(); err != nil {
 		return fmt.Errorf("format volume: %w", err)
 	}
-	if err := exec.Command("sudo", "-n", "mount", "-o", "loop,nodev,nosuid", img, mnt).Run(); err != nil {
+	if err := exec.Command("sudo", "-n", volumeHelper, "mount", b.ID).Run(); err != nil {
 		return fmt.Errorf("mount volume: %w", err)
-	}
-	if err := exec.Command("sudo", "-n", "install", "-d", "-m", "0755", mnt+"/unfret").Run(); err != nil {
-		return err
-	}
-	if err := exec.Command("sudo", "-n", "install", "-d", "-m", "1777", mnt+"/tmp", mnt+"/var-tmp").Run(); err != nil {
-		return err
 	}
 	if err := b.listen(); err != nil {
 		return err
@@ -273,14 +336,15 @@ func removeVolume(id string) error {
 	}
 	if err := unix.Stat(mnt, &dir); err == nil {
 		if dir.Dev != parent.Dev {
-			if err := exec.Command("sudo", "-n", "umount", mnt).Run(); err != nil {
+			if err := exec.Command("sudo", "-n", volumeHelper, "umount", id).Run(); err != nil {
 				return err
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	for _, path := range []string{mnt, base, base + ".img"} {
+	policy := filepath.Join(base, "policy.json")
+	for _, path := range []string{mnt, policy, policy + ".tmp", base, base + ".img"} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -339,9 +403,19 @@ func (m *sandboxSupervisor) create(w http.ResponseWriter, r *http.Request) {
 	}
 	m.boxes[b.ID] = b
 	m.mu.Unlock()
-	if err := errors.Join(b.launch(req), r.Context().Err()); err != nil {
-		m.agent.log.Error("sandbox launch failed", "id", b.ID, "err", errors.Join(err, m.destroy(b)))
-		w.WriteHeader(http.StatusServiceUnavailable)
+	err := errors.Join(b.launch(req), r.Context().Err())
+	status := http.StatusServiceUnavailable
+	if err != nil {
+		if cleanup := m.destroy(b); cleanup != nil {
+			err, status = errors.Join(err, cleanup), http.StatusInternalServerError
+		}
+	}
+	m.mu.Lock()
+	b.settled = true
+	m.mu.Unlock()
+	if err != nil {
+		m.agent.log.Error("sandbox launch failed", "id", b.ID, "err", err)
+		w.WriteHeader(status)
 		return
 	}
 	b.status(w, "running")
@@ -408,12 +482,11 @@ func (m *sandboxSupervisor) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if err := b.proxy.SetPolicy(*body.Network); err != nil {
+		if err := b.setPolicy(*body.Network); err != nil {
 			m.agent.log.Error("sandbox network change failed", "id", b.ID, "err", errors.Join(err, m.destroy(b)))
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		b.policy = *body.Network
 	}
 	state := "running"
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -427,6 +500,13 @@ func (m *sandboxSupervisor) handle(w http.ResponseWriter, r *http.Request) {
 	b.status(w, state)
 }
 
+type cappedBuffer struct{ buf bytes.Buffer }
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.buf.Write(p[:min(len(p), maxExecOutput-c.buf.Len())])
+	return len(p), nil
+}
+
 func (b *linuxSandbox) exec(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -434,11 +514,15 @@ func (b *linuxSandbox) exec(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Command string `json:"command"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Command == "" {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxExecBody)).Decode(&body); err != nil || body.Command == "" {
+		status := http.StatusBadRequest
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			status = http.StatusRequestEntityTooLarge
+		}
+		w.WriteHeader(status)
 		return
 	}
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr cappedBuffer
 	cmd := exec.CommandContext(r.Context(), "docker", "exec", containerPrefix+b.ID, "sh", "-c", body.Command)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
@@ -446,10 +530,17 @@ func (b *linuxSandbox) exec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"exit_code": cmd.ProcessState.ExitCode(), "stdout": stdout.String(), "stderr": stderr.String()})
+	_ = json.NewEncoder(w).Encode(map[string]any{"exit_code": cmd.ProcessState.ExitCode(), "stdout": stdout.buf.String(), "stderr": stderr.buf.String()})
 }
 
 func (b *linuxSandbox) preview(w http.ResponseWriter, r *http.Request) {
+	_, path, _ := strings.Cut(r.URL.EscapedPath(), "/proxy/")
+	target, err := url.Parse("http://runner/" + path)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	target.RawQuery = r.URL.RawQuery
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 	_ = rc.SetReadDeadline(time.Time{})
@@ -466,10 +557,7 @@ func (b *linuxSandbox) preview(w http.ResponseWriter, r *http.Request) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d", fd))
 	}}
 	proxy := httputil.ReverseProxy{Transport: transport, FlushInterval: -1, Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.Out.URL.Scheme, pr.Out.URL.Host = "http", "runner"
-		pr.Out.URL.Path = "/" + r.PathValue("rest")
-		pr.Out.URL.RawPath = ""
-		pr.Out.URL.RawQuery = r.URL.RawQuery
+		pr.Out.URL = target
 		pr.Out.Header.Del("Authorization")
 		pr.Out.Header.Del("X-Agent37-Key")
 	}}

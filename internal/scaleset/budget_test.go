@@ -124,6 +124,7 @@ func TestBudgetHosts(t *testing.T) {
 		{"last idle probe yields to overflow", []scorer.Host{budgetHost("a", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 1, Overflow: "cloud"}, []string{""}, "a", "", 1},
 		{"last idle probe yields to retained host", []scorer.Host{budgetHost("a", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8, RetainedHost: "a"}, []string{""}, "a", "", 1},
 		{"idle offer relocates in one pass", []scorer.Host{budgetHost("a", 8, 1), budgetHost("b", 8, 1)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 1, Overflow: "cloud"}, []string{"b"}, "a", "", 1},
+		{"last idle probe leaves room for a whole-host overflow", []scorer.Host{budgetHost("a", 8, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8, Overflow: "cloud"}, []string{""}, "a", "", 1},
 		{"idle probe leaves the only host of ordinary work", []scorer.Host{budgetHost("a", 8, 4), budgetHost("b", 4, 4)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 8}, []string{"b"}, "a", "", 1},
 		{"assignment launches faster Mac before reused probe", []scorer.Host{mac("studio", 1), mac("mini", 2)}, []demand{{offered: 1, assigned: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 9}, []string{"studiomini"}, "", "mini", 0},
 		{"idle probe stays on slower Mac", []scorer.Host{mac("studio", 1), mac("mini", 2)}, []demand{{offered: 1}}, []float64{1}, scorer.ResourceVector{CPUCores: 9}, []string{"studio"}, "", "", 0},
@@ -170,6 +171,50 @@ func TestBudgetHosts(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) || p.Queue[0].Decision.Host != tc.wantOrdinary {
 				t.Fatalf("got CI on %q and ordinary on %q, want %q and %q", got, p.Queue[0].Decision.Host, tc.want, tc.wantOrdinary)
+			}
+		})
+	}
+}
+
+func TestBudgetKeepsPriorityOfYieldingWork(t *testing.T) {
+	now := time.Now()
+	yields := scorer.ResourceVector{CPUCores: 1, Overflow: "cloud"}
+	retained := scorer.ResourceVector{CPUCores: 1, RetainedHost: "a"}
+	for _, tc := range []struct {
+		name    string
+		hosts   []scorer.Host
+		busy    float64
+		offered int
+		first   scorer.ResourceVector
+		second  scorer.ResourceVector
+		want    [2]scorer.Outcome
+	}{
+		{"ordinary hold queues a later retained request", []scorer.Host{budgetHost("a", 8, 4)}, 4, 0, scorer.ResourceVector{CPUCores: 6}, retained, [2]scorer.Outcome{scorer.OutcomeQueued, scorer.OutcomeQueued}},
+		{"ordinary work takes the last unit before later overflow", []scorer.Host{budgetHost("a", 8, 1)}, 0, 0, scorer.ResourceVector{CPUCores: 1}, yields, [2]scorer.Outcome{scorer.OutcomePlaced, scorer.OutcomeOverflowCloud}},
+		{"overflow waits when a probe moves ordinary work to its host", []scorer.Host{budgetHost("a", 8, 1), budgetHost("b", 8, 1)}, 0, 1, scorer.ResourceVector{CPUCores: 1}, yields, [2]scorer.Outcome{scorer.OutcomePlaced, scorer.OutcomeQueued}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Manager{agingRate: 1.0 / 60}
+			if tc.busy > 0 {
+				tc.hosts[0].Allocations = []scorer.Allocation{{SlotKind: "other", CPUCores: tc.busy, PendingSample: true}}
+			}
+			var sets []demand
+			var rows [][]store.CIRunner
+			if tc.offered > 0 {
+				m.sets = []*scaleSet{{id: 1, cfg: setConfig{OS: "linux", CPUCores: 1, MemGB: 1}}}
+				sets, rows = []demand{{offered: 1}}, [][]store.CIRunner{{{WorkerIdentity: telemetry.WorkerIdentity{Host: "a", BootID: "boot", SlotIndex: 1, LeaseID: "offer"}, State: "offered", WorkerState: store.WorkerStarting, ScaleSetID: 1}}}
+				tc.hosts[0].Allocations = []scorer.Allocation{{SlotKind: "ci-linux", SlotIndex: 1, LeaseID: "offer", CPUCores: 1, Offered: true}}
+			}
+			p, _, _ := m.budget(tc.hosts, rows, sets, []allocator.Request{
+				{ID: "first", BasePriority: 1, CreatedAt: now, Resources: tc.first},
+				{ID: "second", BasePriority: 5, CreatedAt: now, Resources: tc.second},
+			}, now)
+			got := make(map[string]scorer.Decision)
+			for _, q := range p.Queue {
+				got[q.Request.ID] = q.Decision
+			}
+			if got["first"].Outcome != tc.want[0] || got["second"].Outcome != tc.want[1] {
+				t.Errorf("got %s and %s, want %v", got["first"].Outcome, got["second"].Outcome, tc.want)
 			}
 		})
 	}
