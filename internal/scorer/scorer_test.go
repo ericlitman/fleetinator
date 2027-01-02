@@ -51,6 +51,7 @@ func TestLeasedAndUnleasedCPUAttribution(t *testing.T) {
 		"load above the lease is external":                  {10, []Allocation{leased}, nil, nil, 10, 0, 0},
 		"idle unleased holder reserves one slot share":      {0, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, perSlot, 0, 1},
 		"busy unleased holder is not added to its own load": {9, nil, []telemetry.SlotHolder{holder(1, "", "/x")}, nil, 9, 0, 1},
+		"holder of a zero-CPU lease keeps its slot share":   {0, []Allocation{{LeaseID: "batch"}}, []telemetry.SlotHolder{holder(1, "batch", "/x")}, nil, perSlot, 1, 0},
 		"duplicate holder counts once":                      {0, nil, []telemetry.SlotHolder{holder(2, "", "/x"), holder(2, "", "/x")}, []int{2}, perSlot, 0, 1},
 		"malformed holder is unleased":                      {0, []Allocation{leased}, []telemetry.SlotHolder{{Slot: 1, LeaseID: "lease-1", CWD: "/w/tree", Malformed: true}}, nil, 4 + perSlot, 0, 1},
 		"slot from an agent without holders is unleased":    {0, nil, nil, []int{1, 3}, 2 * perSlot, 0, 2},
@@ -176,6 +177,9 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 		"controller in grace": {queue: true, req: t3, mutate: func(h *Host) {
 			h.InStartupGrace, h.ControllerFreshness, h.ControllerT3 = true, telemetry.FreshnessMissing, nil
 		}, reason: "controller telemetry"},
+		"no T3 environment": {req: t3, mutate: func(h *Host) {
+			h.Config.EnvironmentID, h.Freshness = "", telemetry.FreshnessStale
+		}, reason: "no T3 environment"},
 		"missing shhwitch":               {queue: true, req: t3, reason: "shhwitch unavailable"},
 		"disconnected":                   {req: t3, mutate: func(h *Host) { h.Shhwitch = &telemetry.ShhwitchHostHealth{State: "disconnected"} }, reason: "shhwitch"},
 		"stale":                          {queue: true, mutate: func(h *Host) { h.Freshness = telemetry.FreshnessStale }, reason: "telemetry is stale"},
@@ -237,6 +241,7 @@ func TestAdmissionFiltersAndRetainedHost(t *testing.T) {
 				h.Config.EnvironmentID = "env"
 				h.Config.Accounts = map[string][]string{"codex": {"direct"}}
 				h.Report.T3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "env", Projects: []telemetry.T3Project{{CanonicalKey: "github.com/org/repo", WorkspaceRoot: "/repo"}}}
+				h.Report.SampledAt, h.ControllerSampledAt = h.Now, h.Now
 				h.ControllerFreshness = telemetry.FreshnessFresh
 				h.ControllerT3 = &telemetry.T3Report{SampledAt: h.Now, EnvironmentID: "ctrl", Links: []telemetry.T3Link{{EnvironmentID: "env", Access: "full-access", ExpiresAt: h.Now.Add(time.Hour)}}}
 			}

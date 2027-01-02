@@ -2,6 +2,7 @@ package scorer
 
 import (
 	"cmp"
+	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
@@ -44,14 +45,26 @@ type T3LaunchTarget struct {
 	ProviderInstances map[string][]ProviderInstance `json:"providerInstances"`
 }
 
-func t3Failure(rep *telemetry.T3Report, now time.Time) string {
+func t3Failure(rep *telemetry.T3Report, hostSampledAt time.Time) string {
 	switch {
 	case rep == nil:
 		return "T3 telemetry is missing"
 	case rep.Error != "":
 		return "T3 probe failed: " + rep.Error
-	case rep.SampledAt.IsZero() || now.Sub(rep.SampledAt) > telemetry.StaleAfter:
+	case rep.SampledAt.IsZero() || hostSampledAt.Sub(rep.SampledAt) > telemetry.StaleAfter:
 		return "T3 telemetry is stale"
+	}
+	return ""
+}
+
+func t3ImpossibleReason(t T3Requirements, h Host) string {
+	switch env := h.Config.EnvironmentID; {
+	case env == "":
+		return "no T3 environment configured"
+	case t.RetainedEnvironmentID != "" && t.RetainedEnvironmentID != env:
+		return "T3 environment ID does not match"
+	case h.ControllerHost != "" && h.ControllerHost != t.ControllerHost:
+		return fmt.Sprintf("controller is %q, request requires %q", h.ControllerHost, t.ControllerHost)
 	}
 	return ""
 }
@@ -59,16 +72,19 @@ func t3Failure(rep *telemetry.T3Report, now time.Time) string {
 func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatus, string) {
 	var target T3LaunchTarget
 	t, cfg := req.T3, h.Config
+	if reason := t3ImpossibleReason(*t, h); reason != "" {
+		return target, StatusImpossible, reason
+	}
 	if h.Shhwitch != nil && h.Shhwitch.State == "disconnected" {
 		return target, StatusImpossible, "shhwitch reports T3 disconnected"
 	}
 	if h.Report == nil {
 		return target, StatusUnavailable, "T3 telemetry is missing"
 	}
-	if reason := t3Failure(h.Report.T3, h.Now); reason != "" {
+	if reason := t3Failure(h.Report.T3, h.Report.SampledAt); reason != "" {
 		return target, StatusUnavailable, reason
 	}
-	if cfg.EnvironmentID == "" || h.Report.T3.EnvironmentID != cfg.EnvironmentID || t.RetainedEnvironmentID != "" && t.RetainedEnvironmentID != cfg.EnvironmentID {
+	if h.Report.T3.EnvironmentID != cfg.EnvironmentID {
 		return target, StatusImpossible, "T3 environment ID does not match"
 	}
 	controller := h.Report.T3
@@ -77,7 +93,7 @@ func ResolveT3Target(req ResourceVector, h Host) (T3LaunchTarget, CandidateStatu
 		if h.ControllerFreshness != telemetry.FreshnessFresh {
 			return target, StatusUnavailable, "controller telemetry is not fresh"
 		}
-		if reason := t3Failure(controller, h.Now); reason != "" {
+		if reason := t3Failure(controller, h.ControllerSampledAt); reason != "" {
 			return target, StatusUnavailable, "controller " + reason
 		}
 		if !slices.ContainsFunc(controller.Links, func(link telemetry.T3Link) bool {
@@ -165,8 +181,13 @@ func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoo
 			continue
 		}
 		entry := ProviderInstance{DriverKind: driver, ProviderInstanceID: id, AdvertisedModels: a.Models}
+		satisfies := !slices.ContainsFunc(requirements, func(r ModelRequirement) bool {
+			return r.DriverKind == driver && !slices.ContainsFunc(a.Models, r.matches)
+		})
 		if !a.Enabled {
-			standby = append(standby, entry)
+			if len(a.Models) == 0 || satisfies {
+				standby = append(standby, entry)
+			}
 			continue
 		}
 		if !a.Installed || a.Status != "ready" && a.Status != "warning" {
@@ -175,9 +196,7 @@ func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoo
 		if a.AuthStatus != "" && a.AuthStatus != "authenticated" {
 			continue
 		}
-		if !slices.ContainsFunc(requirements, func(r ModelRequirement) bool {
-			return r.DriverKind == driver && !slices.ContainsFunc(a.Models, r.matches)
-		}) {
+		if satisfies {
 			runnable = append(runnable, entry)
 		}
 	}
@@ -185,7 +204,9 @@ func providerInstances(driver string, ids []string, pool []telemetry.ShhwitchPoo
 		return nil
 	}
 	for i := range standby {
-		standby[i].AdvertisedModels = runnable[0].AdvertisedModels
+		if len(standby[i].AdvertisedModels) == 0 {
+			standby[i].AdvertisedModels = runnable[0].AdvertisedModels
+		}
 	}
 	return append(runnable, standby...)
 }

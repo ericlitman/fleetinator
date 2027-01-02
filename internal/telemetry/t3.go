@@ -52,26 +52,15 @@ type T3RunProof struct {
 	ActiveRunIDs  []string `json:"activeRunIds,omitempty"`
 }
 
-type gitOrigin struct {
-	config  string
-	modTime time.Time
-	size    int64
-	key     string
-}
-
-type T3Probe struct {
-	origins map[string]gitOrigin
-}
-
-func (p *T3Probe) Sample(ctx context.Context, holders []SlotHolder, checks []T3RunCheck) *T3Report {
+func SampleT3(ctx context.Context, holders []SlotHolder, checks []T3RunCheck) *T3Report {
 	rep := &T3Report{SampledAt: time.Now().UTC(), threads: make(map[string]SlotHolder)}
-	if err := p.read(ctx, rep, holders, checks); err != nil {
+	if err := rep.read(ctx, holders, checks); err != nil {
 		rep.Error = err.Error()
 	}
 	return rep
 }
 
-func (p *T3Probe) read(ctx context.Context, rep *T3Report, holders []SlotHolder, checks []T3RunCheck) error {
+func (r *T3Report) read(ctx context.Context, holders []SlotHolder, checks []T3RunCheck) error {
 	home := os.Getenv("T3CODE_HOME")
 	if home == "" {
 		dir, err := os.UserHomeDir()
@@ -85,8 +74,8 @@ func (p *T3Probe) read(ctx context.Context, rep *T3Report, holders []SlotHolder,
 	if err != nil {
 		return err
 	}
-	rep.EnvironmentID = strings.TrimSpace(string(id))
-	if rep.EnvironmentID == "" {
+	r.EnvironmentID = strings.TrimSpace(string(id))
+	if r.EnvironmentID == "" {
 		return errors.New("empty T3 environment ID")
 	}
 	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "statev2.sqlite"), RawQuery: "mode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(1)"}
@@ -100,23 +89,19 @@ func (p *T3Probe) read(ctx context.Context, rep *T3Report, holders []SlotHolder,
 		return err
 	}
 	defer func() { _ = rows.Close() }()
-	origins := make(map[string]gitOrigin)
 	for rows.Next() {
 		var root string
 		if err := rows.Scan(&root); err != nil {
 			return err
 		}
-		origin := p.origin(ctx, root)
-		origins[root] = origin
-		if origin.key != "" {
-			rep.Projects = append(rep.Projects, T3Project{WorkspaceRoot: root, CanonicalKey: origin.key})
+		if key := canonicalOrigin(ctx, root); key != "" {
+			r.Projects = append(r.Projects, T3Project{WorkspaceRoot: root, CanonicalKey: key})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	p.origins = origins
-	if err := rep.readLinks(ctx, db); err != nil {
+	if err := r.readLinks(ctx, db); err != nil {
 		return err
 	}
 	for _, h := range holders {
@@ -132,14 +117,14 @@ func (p *T3Probe) read(ctx context.Context, rep *T3Report, holders []SlotHolder,
 		if err != nil {
 			return err
 		}
-		rep.threads[h.ThreadID] = SlotHolder{WorkflowEnvironmentID: env.String, WorkflowRunID: run.String}
+		r.threads[h.ThreadID] = SlotHolder{WorkflowEnvironmentID: env.String, WorkflowRunID: run.String}
 	}
 	for _, check := range checks {
 		proof, err := runProof(ctx, db, check)
 		if err != nil {
 			return err
 		}
-		rep.RunProofs = append(rep.RunProofs, proof)
+		r.RunProofs = append(r.RunProofs, proof)
 	}
 	return nil
 }
@@ -169,64 +154,36 @@ func (r *T3Report) readLinks(ctx context.Context, db *sql.DB) error {
 	return rows.Err()
 }
 
-func (p *T3Probe) origin(ctx context.Context, root string) gitOrigin {
+func canonicalOrigin(ctx context.Context, root string) string {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil || !filepath.IsAbs(real) {
-		return gitOrigin{}
+		return ""
 	}
-	gitDir := filepath.Join(real, ".git")
-	info, err := os.Stat(gitDir)
-	if err != nil {
-		return gitOrigin{}
-	}
-	if !info.IsDir() {
-		file, err := os.ReadFile(gitDir)
-		if err != nil {
-			return gitOrigin{}
-		}
-		gitDir = strings.TrimSpace(strings.TrimPrefix(string(file), "gitdir:"))
-		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(real, gitDir)
-		}
-		if common, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-			path := strings.TrimSpace(string(common))
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(gitDir, path)
-			}
-			gitDir = path
-		}
-	}
-	config := filepath.Join(gitDir, "config")
-	info, err = os.Stat(config)
-	if err != nil {
-		return gitOrigin{}
-	}
-	if old := p.origins[root]; old.config == config && old.modTime.Equal(info.ModTime()) && old.size == info.Size() {
-		return old
-	}
-	origin := gitOrigin{config: config, modTime: info.ModTime(), size: info.Size()}
 	top, err := exec.CommandContext(ctx, "git", "-C", real, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
-		return origin
+		return ""
 	}
 	checkout, err := filepath.EvalSymlinks(strings.TrimSpace(string(top)))
 	if err != nil || checkout != real {
-		return origin
+		return ""
 	}
 	remote, err := exec.CommandContext(ctx, "git", "-C", real, "remote", "get-url", "origin").Output()
 	if err != nil {
-		return origin
+		return ""
 	}
 	raw := strings.ToLower(strings.TrimSpace(string(remote)))
-	raw = strings.Replace(raw, "git@github.com:", "ssh://git@github.com/", 1)
-	u, err := url.Parse(raw)
-	if err == nil && u.Hostname() == "github.com" {
-		path := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
-		if parts := strings.Split(path, "/"); len(parts) == 3 && parts[1] != "" && parts[2] != "" {
-			origin.key = "github.com" + path
-		}
+	if path, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		raw = "ssh://git@github.com/" + path
 	}
-	return origin
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() != "github.com" {
+		return ""
+	}
+	path := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
+	if parts := strings.Split(path, "/"); len(parts) != 3 || parts[1] == "" || parts[2] == "" {
+		return ""
+	}
+	return "github.com" + path
 }
 
 func runProof(ctx context.Context, db *sql.DB, c T3RunCheck) (T3RunProof, error) {
@@ -234,12 +191,10 @@ func runProof(ctx context.Context, db *sql.DB, c T3RunCheck) (T3RunProof, error)
 	rows, err := db.QueryContext(ctx, `WITH RECURSIVE
 		delivery AS (
 			SELECT run_id, ended_at FROM workflow_runs
-			WHERE workflow = 'ticket-delivery' AND idempotency_key = ?1
+			WHERE workflow = 'ticket-delivery' AND parent_run_id = ?2 AND idempotency_key = ?1
 		),
 		tree(run_id, ended_at) AS (
 			SELECT run_id, ended_at FROM delivery
-			UNION
-			SELECT run_id, ended_at FROM workflow_runs WHERE parent_run_id = ?2 AND idempotency_key = ?1
 			UNION
 			SELECT r.run_id, r.ended_at FROM workflow_runs r JOIN tree ON r.parent_run_id = tree.run_id
 		)

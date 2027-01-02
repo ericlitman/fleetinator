@@ -28,12 +28,15 @@ func TestAssignBatch(t *testing.T) {
 		"retained first":       {[]BatchDelivery{first, pinned}, 0, []scorer.Outcome{scorer.OutcomeQueued, scorer.OutcomePlaced}},
 		"retained unreachable": {[]BatchDelivery{gone, first}, 0, []scorer.Outcome{scorer.OutcomeRetainedHostUnreachable, scorer.OutcomePlaced}},
 		"retained load":        {[]BatchDelivery{pinned}, 95, []scorer.Outcome{scorer.OutcomeQueued}},
+		"retained host lost":   {[]BatchDelivery{pinned}, 0, []scorer.Outcome{scorer.OutcomePlaced}},
+		"host unregistered":    {[]BatchDelivery{first}, 0, []scorer.Outcome{scorer.OutcomePlaced}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			st := openStore(t, filepath.Join(privateTempDir(t), "fleet.db"))
 			now := func() time.Time { return testNow }
 			cpu := tc.cpu
+			change := func(*scorer.Host) {}
 			fleet := func() []scorer.Host {
 				h := testFleet("boot")()[0]
 				h.Config.EnvironmentID = "env"
@@ -41,6 +44,8 @@ func TestAssignBatch(t *testing.T) {
 				h.Now = testNow
 				h.Report.CPUUsedPercent = &cpu
 				h.Report.T3 = &telemetry.T3Report{SampledAt: testNow, EnvironmentID: "env", Projects: []telemetry.T3Project{{CanonicalKey: "github.com/org/repo", WorkspaceRoot: "/projects/repo"}}}
+				h.Report.SampledAt = testNow
+				change(&h)
 				return []scorer.Host{h}
 			}
 			b := BatchRequest{BatchRunID: "batch", BatchKey: "key", Repo: "Org/Repo", CheckoutDir: "repo", ControllerHost: "linux-1", ControllerEnvironmentID: "env", Deliveries: tc.deliveries}
@@ -79,6 +84,39 @@ func TestAssignBatch(t *testing.T) {
 				cpu = 0
 				if placed := assign()[0]; placed.Outcome != scorer.OutcomePlaced || !placed.Retained {
 					t.Fatalf("retained after load: %+v", placed)
+				}
+			case "retained host lost", "host unregistered":
+				proof := telemetry.T3RunProof{ReservationID: items[0].ReservationID, BatchRunID: b.BatchRunID, DeliveryKey: items[0].DeliveryKey, ActiveRunIDs: []string{"child"}}
+				if err := st.ApplyT3RunProofs(ctx, b.ControllerHost, []telemetry.T3RunProof{proof}, testNow); err != nil {
+					t.Fatal(err)
+				}
+				change = func(h *scorer.Host) { h.Freshness = telemetry.FreshnessStale }
+				if stale := assign()[0]; stale.Outcome != scorer.OutcomeQueued || len(st.WorkflowLeases()) != 1 {
+					t.Fatalf("stale host: %+v", stale)
+				}
+				want := scorer.OutcomeRetainedHostUnreachable
+				change = func(h *scorer.Host) { h.Config.EnvironmentID = "" }
+				if name == "host unregistered" {
+					want = scorer.OutcomeRejected
+					change = func(h *scorer.Host) { h.Config.Host = "linux-2" }
+				}
+				for range 2 {
+					lost := assign()[0]
+					res, err := st.Reservation(ctx, lost.ReservationID)
+					occupancy, occupancyErr := st.Occupancy(ctx)
+					if lost.Outcome != want || lost.Reason == "" || err != nil || res.State != StateFailed || occupancyErr != nil || len(occupancy) != 0 || len(st.WorkflowLeases()) != 0 {
+						t.Fatalf("lost host: %+v, %+v, %+v, %v %v", lost, res, occupancy, err, occupancyErr)
+					}
+				}
+				calls := 0
+				change = func(h *scorer.Host) {
+					if calls++; calls > 1 {
+						h.Freshness = telemetry.FreshnessStale
+					}
+				}
+				b.Deliveries = []BatchDelivery{{Lineage: "third", Generation: 1, DeliveryKey: "delivery-3"}}
+				if placed := assign()[0]; placed.Outcome != scorer.OutcomePlaced {
+					t.Fatalf("one snapshot: %+v", placed)
 				}
 			case "partial wave":
 				if _, err := st.ReleaseAssignment(ctx, items[0].AssignmentID, testNow); err != nil {

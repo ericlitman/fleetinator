@@ -39,9 +39,9 @@ func (s *Server) fleet() []scorer.Host {
 	for i, cfg := range s.reg.Hosts {
 		rec, freshness := s.cache.Get(cfg.Host)
 		hosts[i] = scorer.Host{Config: cfg, Freshness: freshness, InStartupGrace: inGrace, ReceivedAt: rec.ReceivedAt,
-			Now: now, ControllerT3: controller.Report.T3, ControllerFreshness: controllerFreshness}
-		if shh.Reachable {
-			provider := shh.Hosts[cfg.Host]
+			Now: now, ControllerT3: controller.Report.T3, ControllerFreshness: controllerFreshness,
+			ControllerSampledAt: controller.Report.SampledAt, ControllerHost: s.reg.Controller}
+		if provider, ok := shh.Hosts[cfg.Host]; ok {
 			hosts[i].Shhwitch = &provider
 		}
 		if freshness != telemetry.FreshnessMissing {

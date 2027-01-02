@@ -74,6 +74,8 @@ type Host struct {
 	Shhwitch            *telemetry.ShhwitchHostHealth
 	ControllerT3        *telemetry.T3Report
 	ControllerFreshness telemetry.Freshness
+	ControllerSampledAt time.Time
+	ControllerHost      string
 	Now                 time.Time
 	Config              registry.HostConfig
 	Freshness           telemetry.Freshness
@@ -264,6 +266,11 @@ func impossibleReason(req ResourceVector, h Host) string {
 	cfg := h.Config
 	if cfg.Weight <= 0 {
 		return "weight is 0"
+	}
+	if req.T3 != nil {
+		if reason := t3ImpossibleReason(*req.T3, h); reason != "" {
+			return reason
+		}
 	}
 	for _, capability := range req.RequiredCapabilities {
 		if !hasCapability(cfg, capability) {
@@ -458,7 +465,8 @@ func effectiveCPU(h Host) float64 {
 			reflectedCPU += a.CPUCores
 		}
 	}
-	_, unleased := HeavyHolders(h.Report, h.Allocations)
+	reserving := slices.DeleteFunc(slices.Clone(h.Allocations), func(a Allocation) bool { return a.CPUCores <= 0 })
+	_, unleased := HeavyHolders(h.Report, reserving)
 	unleasedCPU := float64(unleased) * total / float64(h.Config.HeavyRunSlots)
 	externalCPU := max(0, *h.Report.CPUUsedPercent/100*total-reflectedCPU)
 	return leasedCPU + max(externalCPU, unleasedCPU)

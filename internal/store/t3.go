@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ericlitman/fleetinator/internal/allocator"
 	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
 )
@@ -146,6 +147,7 @@ func (s *Store) AssignBatch(ctx context.Context, b BatchRequest, now func() time
 		return nil, err
 	}
 	items := make([]BatchItem, len(requests))
+	var failedLeases []string
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		created := now().UnixNano()
 		for _, retained := range []bool{true, false} {
@@ -167,13 +169,17 @@ func (s *Store) AssignBatch(ctx context.Context, b BatchRequest, now func() time
 				items[i] = BatchItem{Lineage: req.Lineage, Generation: req.Generation, DeliveryKey: req.DeliveryKey, ReservationID: id}
 			}
 		}
-		if err := s.dispatch(ctx, tx, now, fleet, agingRate); err != nil {
+		hosts := fleet()
+		if err := s.dispatch(ctx, tx, now, func() []scorer.Host { return hosts }, agingRate); err != nil {
 			return err
 		}
-		hosts := fleet()
 		for i, req := range requests {
-			if err := items[i].resolve(ctx, tx, req.ResourceVector, hosts); err != nil {
+			failedLease, err := items[i].resolve(ctx, tx, req.ResourceVector, hosts, now())
+			if err != nil {
 				return err
+			}
+			if failedLease != "" {
+				failedLeases = append(failedLeases, failedLease)
 			}
 		}
 		return nil
@@ -181,37 +187,64 @@ func (s *Store) AssignBatch(ctx context.Context, b BatchRequest, now func() time
 	if err != nil {
 		return nil, err
 	}
+	s.workflowMu.Lock()
+	defer s.workflowMu.Unlock()
+	for _, lease := range failedLeases {
+		delete(s.workflowLeases, lease)
+	}
 	return items, nil
 }
 
-func (item *BatchItem) resolve(ctx context.Context, tx *sql.Tx, req scorer.ResourceVector, hosts []scorer.Host) error {
+func (item *BatchItem) resolve(ctx context.Context, tx *sql.Tx, req scorer.ResourceVector, hosts []scorer.Host, now time.Time) (failedLease string, err error) {
 	r, err := loadReservation(ctx, tx, item.ReservationID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	item.Outcome, item.Reason = r.Outcome, r.Reason
 	switch r.State {
 	case StateReleased:
 		item.Outcome, item.Reason = outcomeReleased, "reservation already released"
-		return nil
+		return "", nil
 	case StatePending, StateFailed:
-		return nil
+		return "", nil
 	}
-	i := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == r.Host })
-	if i < 0 || hosts[i].Freshness != telemetry.FreshnessFresh {
-		item.Outcome, item.Reason = scorer.OutcomeQueued, "assigned host has no fresh telemetry"
-		return nil
+	var target scorer.T3LaunchTarget
+	status, reason := scorer.StatusImpossible, r.Host+": not in the hosts registry"
+	if i := slices.IndexFunc(hosts, func(h scorer.Host) bool { return h.Config.Host == r.Host }); i >= 0 {
+		if hosts[i].Freshness != telemetry.FreshnessFresh {
+			item.Outcome, item.Reason = scorer.OutcomeQueued, "assigned host has no fresh telemetry"
+			return "", nil
+		}
+		target, status, reason = scorer.ResolveT3Target(req, hosts[i])
 	}
-	target, status, reason := scorer.ResolveT3Target(req, hosts[i])
-	if status != scorer.StatusEligible {
+	switch status {
+	case scorer.StatusEligible:
+	case scorer.StatusImpossible:
+		item.Outcome, item.Reason = scorer.OutcomeRejected, reason
+		if req.RetainedHost != "" {
+			item.Outcome = scorer.OutcomeRetainedHostUnreachable
+		}
+		return r.LeaseID, failAssigned(ctx, tx, r, req, item.Outcome, reason, now)
+	default:
 		item.Outcome, item.Reason = scorer.OutcomeQueued, reason
-		return nil
+		return "", nil
 	}
 	placement := &BatchPlacement{AssignmentID: r.AssignmentID, LeaseID: r.LeaseID, Host: r.Host, Retained: req.RetainedHost != "", T3LaunchTarget: target}
 	err = tx.QueryRowContext(ctx, `SELECT score,(SELECT count(*) FROM reservations WHERE host=? AND id<>? AND state IN ('active','granted','unknown'))
 		FROM placement_decisions WHERE reservation_id=? AND outcome='placed'`, r.Host, r.ID, r.ID).Scan(&placement.Score, &placement.ObservedActive)
 	item.BatchPlacement = placement
-	return err
+	return "", err
+}
+
+func failAssigned(ctx context.Context, tx *sql.Tx, r Reservation, req scorer.ResourceVector, outcome scorer.Outcome, reason string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET state = 'released', updated_at = ? WHERE reservation_id = ?`, now.UnixNano(), r.ID); err != nil {
+		return err
+	}
+	return persist(ctx, tx, allocator.Placement{
+		Request:           allocator.Request{ID: r.ID, Resources: req},
+		EffectivePriority: float64(r.BasePriority),
+		Decision:          scorer.Decision{Outcome: outcome, Host: r.Host, Reason: reason, Candidates: []scorer.Candidate{}},
+	}, LifecycleT3RunVerified, "", now)
 }
 
 func (s *Store) OpenT3RunChecks(ctx context.Context) ([]telemetry.T3RunCheck, error) {

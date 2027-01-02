@@ -33,6 +33,7 @@ func TestResolveT3Target(t *testing.T) {
 		"repo missing": {func(r *ResourceVector, _ *Host) { r.T3.Repo = "org/missing" }, StatusImpossible, ""},
 		"controller local": {func(r *ResourceVector, h *Host) {
 			r.T3.ControllerHost = "worker"
+			h.ControllerHost = "worker"
 			r.T3.ControllerEnvironmentID = "env"
 			h.ControllerT3 = nil
 		}, StatusEligible, primary},
@@ -40,16 +41,34 @@ func TestResolveT3Target(t *testing.T) {
 		"controller stale":        {func(_ *ResourceVector, h *Host) { h.ControllerFreshness = telemetry.FreshnessStale }, StatusUnavailable, ""},
 		"controller sample stale": {func(_ *ResourceVector, h *Host) { h.ControllerT3.SampledAt = now.Add(-time.Minute) }, StatusUnavailable, ""},
 		"host sample stale":       {func(_ *ResourceVector, h *Host) { h.Report.T3.SampledAt = now.Add(-time.Minute) }, StatusUnavailable, ""},
-		"wrong environment":       {func(_ *ResourceVector, h *Host) { h.Report.T3.EnvironmentID = "other" }, StatusImpossible, ""},
-		"missing link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links = nil }, StatusImpossible, ""},
-		"expired link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].ExpiresAt = now }, StatusImpossible, ""},
-		"limited link":            {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].Access = "read-only" }, StatusImpossible, ""},
-		"no shhwitch":             {func(_ *ResourceVector, h *Host) { h.Shhwitch = nil }, StatusUnavailable, ""},
-		"degraded":                {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "degraded" }, StatusEligible, primary},
-		"disconnected":            {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "disconnected" }, StatusImpossible, ""},
-		"empty accounts":          {func(r *ResourceVector, _ *Host) { r.T3.AccountsByHost = map[string]map[string][]string{"worker": {}} }, StatusImpossible, ""},
-		"standby only":            {func(_ *ResourceVector, h *Host) { h.Config.Accounts["claudeAgent"] = []string{"off"} }, StatusImpossible, ""},
-		"option mismatch":         {func(r *ResourceVector, _ *Host) { r.T3.Requirements[0].OptionValue = "low" }, StatusImpossible, ""},
+		"agent clocks behind": {func(_ *ResourceVector, h *Host) {
+			behind := now.Add(-30 * time.Second)
+			h.Report.SampledAt, h.Report.T3.SampledAt = behind, behind
+			h.ControllerSampledAt, h.ControllerT3.SampledAt = behind, behind
+		}, StatusEligible, primary},
+		"no T3 environment offline": {func(_ *ResourceVector, h *Host) { h.Config.EnvironmentID, h.Report = "", nil }, StatusImpossible, ""},
+		"no T3 environment online":  {func(_ *ResourceVector, h *Host) { h.Config.EnvironmentID, h.Report.T3 = "", nil }, StatusImpossible, ""},
+		"retired controller": {func(r *ResourceVector, _ *Host) {
+			r.T3.ControllerHost = "worker"
+			r.T3.ControllerEnvironmentID = "env"
+		}, StatusImpossible, ""},
+		"standby catalog": {func(_ *ResourceVector, h *Host) {
+			pool := h.Shhwitch.Pools["claudeAgent"]
+			pool[2].Models = append([]telemetry.ProviderModel{{ID: "claude-haiku-5"}}, pool[0].Models...)
+		}, StatusEligible, primary},
+		"standby catalog mismatch": {func(_ *ResourceVector, h *Host) {
+			h.Shhwitch.Pools["claudeAgent"][2].Models = []telemetry.ProviderModel{{ID: "claude-haiku-5"}}
+		}, StatusEligible, primary},
+		"wrong environment": {func(_ *ResourceVector, h *Host) { h.Report.T3.EnvironmentID = "other" }, StatusImpossible, ""},
+		"missing link":      {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links = nil }, StatusImpossible, ""},
+		"expired link":      {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].ExpiresAt = now }, StatusImpossible, ""},
+		"limited link":      {func(_ *ResourceVector, h *Host) { h.ControllerT3.Links[0].Access = "read-only" }, StatusImpossible, ""},
+		"no shhwitch":       {func(_ *ResourceVector, h *Host) { h.Shhwitch = nil }, StatusUnavailable, ""},
+		"degraded":          {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "degraded" }, StatusEligible, primary},
+		"disconnected":      {func(_ *ResourceVector, h *Host) { h.Shhwitch.State = "disconnected" }, StatusImpossible, ""},
+		"empty accounts":    {func(r *ResourceVector, _ *Host) { r.T3.AccountsByHost = map[string]map[string][]string{"worker": {}} }, StatusImpossible, ""},
+		"standby only":      {func(_ *ResourceVector, h *Host) { h.Config.Accounts["claudeAgent"] = []string{"off"} }, StatusImpossible, ""},
+		"option mismatch":   {func(r *ResourceVector, _ *Host) { r.T3.Requirements[0].OptionValue = "low" }, StatusImpossible, ""},
 		"second model missing": {func(r *ResourceVector, _ *Host) {
 			r.T3.Requirements = append(r.T3.Requirements, ModelRequirement{DriverKind: "claudeAgent", Match: "exact", Model: "missing"})
 		}, StatusImpossible, ""},
@@ -58,6 +77,8 @@ func TestResolveT3Target(t *testing.T) {
 			h := idleHost("worker", "linux", 1, 1)
 			h.Now = now
 			h.Config.EnvironmentID = "env"
+			h.Report.SampledAt, h.ControllerSampledAt = now, now
+			h.ControllerHost = "controller"
 			h.ControllerFreshness = telemetry.FreshnessFresh
 			h.ControllerT3 = &telemetry.T3Report{SampledAt: now, EnvironmentID: "ctrl", Links: []telemetry.T3Link{{EnvironmentID: "env", Access: "full-access", ExpiresAt: now.Add(time.Hour)}}}
 			h.Report.T3 = &telemetry.T3Report{SampledAt: now, EnvironmentID: "env", Projects: []telemetry.T3Project{project(other), project("/b/projects/repo"), project(primary)}}
@@ -81,11 +102,21 @@ func TestResolveT3Target(t *testing.T) {
 				var ids []string
 				for _, p := range target.ProviderInstances["claudeAgent"] {
 					ids = append(ids, p.ProviderInstanceID)
-					if !reflect.DeepEqual(p.AdvertisedModels, models) {
+					want := models
+					for _, a := range h.Shhwitch.Pools["claudeAgent"] {
+						if a.InstanceID == p.ProviderInstanceID && len(a.Models) > 0 {
+							want = a.Models
+						}
+					}
+					if !reflect.DeepEqual(p.AdvertisedModels, want) {
 						t.Fatalf("models for %s = %v", p.ProviderInstanceID, p.AdvertisedModels)
 					}
 				}
-				if !slices.Equal(ids, []string{"second", "first", "off"}) {
+				want := []string{"second", "first", "off"}
+				if name == "standby catalog mismatch" {
+					want = want[:2]
+				}
+				if !slices.Equal(ids, want) {
 					t.Fatalf("instances = %v", ids)
 				}
 			}

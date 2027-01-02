@@ -119,14 +119,13 @@ func (a *Agent) postReport(ctx context.Context, rep telemetry.HostReport) error 
 }
 
 func (a *Agent) observeT3(ctx context.Context) {
-	var probe telemetry.T3Probe
 	ticker := time.NewTicker(ReportInterval)
 	defer ticker.Stop()
 	for {
 		a.mu.Lock()
 		holders, checks := a.holders, a.checks
 		a.mu.Unlock()
-		sample := probe.Sample(ctx, holders, checks)
+		sample := telemetry.SampleT3(ctx, holders, checks)
 		a.mu.Lock()
 		a.t3 = sample
 		a.mu.Unlock()

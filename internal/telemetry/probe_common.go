@@ -62,9 +62,10 @@ func (r *HostReport) AttachT3(sample *T3Report) {
 	}
 	for i, h := range r.HeavySlotHolders {
 		if h.ThreadID != "" && h.LeaseID == "" {
-			thread := sample.threads[h.ThreadID]
-			r.HeavySlotHolders[i].WorkflowEnvironmentID = thread.WorkflowEnvironmentID
-			r.HeavySlotHolders[i].WorkflowRunID = thread.WorkflowRunID
+			if thread := sample.threads[h.ThreadID]; thread.WorkflowRunID != "" {
+				r.HeavySlotHolders[i].WorkflowEnvironmentID = thread.WorkflowEnvironmentID
+				r.HeavySlotHolders[i].WorkflowRunID = thread.WorkflowRunID
+			}
 		}
 	}
 }
