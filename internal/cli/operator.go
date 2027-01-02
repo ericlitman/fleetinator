@@ -218,7 +218,10 @@ func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 func runPick(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("pick", flag.ContinueOnError)
-	client := operatorFlags(fs)
+	client := operatorClient{
+		serverURL: fs.String("server", "https://x11.tail062eee.ts.net:8325", "fleetinator server base URL"),
+		tokenFile: fs.String("token-file", "", "path to operator or host bearer token file (mode 0600)"),
+	}
 	asJSON := fs.Bool("json", false, "output raw JSON")
 	var req scorer.ResourceVector
 	fs.StringVar(&req.WorkloadKind, "workload", "", "workload kind")
@@ -233,6 +236,21 @@ func runPick(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	if req.WorkloadKind == "" {
 		return errors.New("pick requires --workload <kind>")
+	}
+	if !flagVisited(fs, "server") {
+		*client.serverURL = cmp.Or(os.Getenv("FLEETINATOR_SERVER"), *client.serverURL)
+	}
+	if !flagVisited(fs, "token-file") {
+		path, err := defaultConfigPath("operator.token")
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			path = filepath.Join(filepath.Dir(path), "token")
+		} else if err != nil {
+			return err
+		}
+		*client.tokenFile = path
 	}
 	body, err := client.post(ctx, req, "pick")
 	if err != nil {

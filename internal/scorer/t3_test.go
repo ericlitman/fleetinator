@@ -14,8 +14,9 @@ func TestResolveT3Target(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	const primary = "/a/projects/repo"
 	const other = "/alt"
+	idsByPath := map[string]string{primary: "main", other: "alt", "/b/projects/repo": "second"}
 	project := func(path string) telemetry.T3Project {
-		return telemetry.T3Project{WorkspaceRoot: path, CanonicalKey: "github.com/org/repo"}
+		return telemetry.T3Project{ProjectID: idsByPath[path], WorkspaceRoot: path, CanonicalKey: "github.com/org/repo"}
 	}
 	for name, tc := range map[string]struct {
 		change func(*ResourceVector, *Host)
@@ -29,9 +30,24 @@ func TestResolveT3Target(t *testing.T) {
 			r.RetainedHost = "worker"
 			r.T3.PreferredProjects = map[string]string{"worker": "/gone"}
 		}, StatusImpossible, ""},
-		"sole":         {func(_ *ResourceVector, h *Host) { h.Report.T3.Projects = []telemetry.T3Project{project(other)} }, StatusEligible, other},
-		"ambiguous":    {func(r *ResourceVector, _ *Host) { r.T3.CheckoutDir = "none" }, StatusImpossible, ""},
-		"repo missing": {func(r *ResourceVector, _ *Host) { r.T3.Repo = "org/missing" }, StatusImpossible, ""},
+		"sole": {func(_ *ResourceVector, h *Host) { h.Report.T3.Projects = []telemetry.T3Project{project(other)} }, StatusEligible, other},
+		"duplicate path": {func(_ *ResourceVector, h *Host) {
+			empty, later := project(other), project(other)
+			empty.ProjectID, later.ProjectID = "", "z"
+			h.Report.T3.Projects = []telemetry.T3Project{empty, later, project(other), later, empty}
+		}, StatusEligible, other},
+		"shared ID across paths": {func(_ *ResourceVector, h *Host) {
+			second := project("/another")
+			second.ProjectID = project(other).ProjectID
+			h.Report.T3.Projects = []telemetry.T3Project{project(other), second}
+		}, StatusImpossible, ""},
+		"legacy project": {func(_ *ResourceVector, h *Host) {
+			h.Report.T3.Projects = []telemetry.T3Project{project("/legacy")}
+		}, StatusEligible, "/legacy"},
+		"held after resolution": {func(_ *ResourceVector, h *Host) { h.Held = true }, StatusEligible, primary},
+		"non-T3 placement":      {func(r *ResourceVector, _ *Host) { r.T3 = nil }, StatusEligible, ""},
+		"ambiguous":             {func(r *ResourceVector, _ *Host) { r.T3.CheckoutDir = "none" }, StatusImpossible, ""},
+		"repo missing":          {func(r *ResourceVector, _ *Host) { r.T3.Repo = "org/missing" }, StatusImpossible, ""},
 		"controller local": {func(r *ResourceVector, h *Host) {
 			r.T3.ControllerHost = "worker"
 			h.ControllerHost = "worker"
@@ -95,9 +111,23 @@ func TestResolveT3Target(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&req, &h)
 			}
+			decision := Pick(req, []Host{h})
+			if req.T3 == nil {
+				if decision.Outcome != OutcomePlaced || decision.T3Target != nil {
+					t.Fatalf("non-T3 decision = %+v", decision)
+				}
+				return
+			}
 			target, status, reason := ResolveT3Target(req, h)
-			if status != tc.status || target.ProjectPath != tc.path || status != StatusEligible && reason == "" {
-				t.Fatalf("got %s, %q, %q", status, target.ProjectPath, reason)
+			if status != tc.status || target.ProjectPath != tc.path || target.ProjectID != idsByPath[tc.path] || status != StatusEligible && reason == "" {
+				t.Fatalf("got %s, path %q, ID %q, %q", status, target.ProjectPath, target.ProjectID, reason)
+			}
+			if status == StatusEligible && !h.Held {
+				if decision.Outcome != OutcomePlaced || !reflect.DeepEqual(decision.T3Target, &target) {
+					t.Fatalf("placed decision = %+v, want target %+v", decision, target)
+				}
+			} else if decision.Outcome == OutcomePlaced || decision.T3Target != nil {
+				t.Fatalf("unexpected placement or target = %+v", decision)
 			}
 			if status == StatusEligible {
 				var ids []string

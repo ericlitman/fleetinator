@@ -115,7 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/assignments/batch", s.operator(s.handleBatch))
 	mux.HandleFunc("POST /v1/assignments/{id}/heartbeat", s.operator(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/assignments/{id}/release", s.operator(s.handleRelease))
-	mux.HandleFunc("POST /v1/pick", s.operator(s.handlePick))
+	mux.HandleFunc("POST /v1/pick", s.operatorOrHost(s.handlePick))
 	mux.HandleFunc("POST /v1/hosts/{host}/drain", s.operator(s.handleDrain))
 	mux.HandleFunc("POST /v1/hosts/{host}/undrain", s.operator(s.handleUndrain))
 	mux.HandleFunc("GET /v1/decisions", s.operator(s.handleDecisions))
@@ -168,6 +168,21 @@ func (s *Server) authorized(r *http.Request, tokenKey string) bool {
 func (s *Server) operator(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(r, OperatorTokenKey) {
+			writeUnauthorized(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) operatorOrHost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		presented, ok := auth.BearerToken(r)
+		matched := auth.ConstantTimeEqual(presented, s.tokens[OperatorTokenKey])
+		for _, host := range s.reg.Hosts {
+			matched = auth.ConstantTimeEqual(presented, s.tokens[host.Host]) || matched
+		}
+		if !ok || !matched {
 			writeUnauthorized(w)
 			return
 		}

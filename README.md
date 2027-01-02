@@ -15,7 +15,7 @@ CGO_ENABLED=0 go build .
 - `fleetinator server --hosts <hosts.json> --tokens <tokens.json> [--aging-rate <levels per second>] [--scalesets <scalesets.json>] [--webhook-listen <loopback address>]`
 - `fleetinator agent --host <name> --server <url> --token-file <host.token> [--simlock <path>] [--listen <loopback address>]`
 - `fleetinator status --server <url> --token-file <operator.token> [--json]`
-- `fleetinator pick --workload <kind> [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--os any|linux|darwin] [--json]`
+- `fleetinator pick --workload <kind> [--server <url>] [--token-file <path>] [--cpu <cores>] [--mem <gb>] [--slot-kind <kind>] [--sim-user <user>] [--retained-host <host>] [--os any|linux|darwin] [--json]`
 - `fleetinator decisions [--host <host>] [--limit <n>] [--json]`
 - `fleetinator drain <host> [--reason <text>]`
 - `fleetinator undrain <host>`
@@ -24,7 +24,9 @@ CGO_ENABLED=0 go build .
 - `fleetinator hosts validate --file <hosts.json>`
 - `fleetinator hosts export --file <hosts.json> --format workflow-hosts|data-retention`
 
-`pick`, `decisions`, `drain`, `undrain` and `worker force-release` take `--server <url>` and `--token-file <operator.token>`, like `status`.
+`pick` uses `--server`, then `FLEETINATOR_SERVER`, then `https://x11.tail062eee.ts.net:8325`. Without `--token-file`, it reads `~/.config/fleetinator/operator.token` and falls back to `~/.config/fleetinator/token` only if the operator file is absent.
+
+`decisions`, `drain`, `undrain` and `worker force-release` take `--server <url>` and `--token-file <operator.token>`, like `status`.
 
 The agent reports every 5 seconds. The server reads `hosts.json` and `tokens.json` at startup.
 
@@ -49,7 +51,7 @@ To send a **real page** for an isolated pool, run `FLEETINATOR_HARK_DRILL=1 secr
 
 ## Placement API
 
-All requests take the operator token, except `confirm-exit`, which takes the token of the worker's host.
+Placement requests require the operator token with two exceptions. `pick` also accepts the token of any host in `hosts.json`, including hosts with zero weight. `confirm-exit` requires the token of the worker's host.
 
 | Request | Effect |
 | --- | --- |
@@ -61,7 +63,7 @@ All requests take the operator token, except `confirm-exit`, which takes the tok
 | `POST /v1/assignments/{id}/release` | Releases an assignment, or starts draining its worker |
 | `POST /v1/workers/{id}/confirm-exit` | Frees a worker slot after exit and cleanup. HTTP `404` means that the server holds no such worker, so the host frees its own slot |
 | `POST /v1/workers/{id}/force-release` | Frees a worker slot without host confirmation |
-| `POST /v1/pick` | Previews where a new request would go after every queued one, and records nothing |
+| `POST /v1/pick` | Previews placement after every queued request and records nothing. Only placed T3 requests return `t3Target`, including `projectPath` and, when reported, `projectId` |
 | `POST /v1/hosts/{host}/drain`, `/undrain` | Stops or allows new placements on a host |
 | `GET /v1/decisions?host=&workloadKind=&limit=` | Returns the placement audit log |
 
@@ -85,8 +87,8 @@ A batch identifies each delivery by repository, lineage and generation. Replay a
 
 ## Authentication and limits
 
-- `server` requires `--tokens`. `tokens.json` maps each host name to its telemetry bearer token (`POST /v1/telemetry/{host}`) and `"operator"` to the operator bearer token (every other `/v1` request, except as listed above). `operator` is not a valid host name.
-- `agent` and the operator commands require `--token-file`, a file that holds one token.
+- `server` requires `--tokens`. `tokens.json` maps each registered host name to its bearer token for `POST /v1/telemetry/{host}`, `pick` and worker exit confirmation. The reserved key `"operator"` holds the operator bearer token.
+- `agent` and all operator commands except `pick` require `--token-file`, a file that holds one token.
 - `tokens.json` and token files must be owned by the user that runs `fleetinator`, with mode `0600`. The directory of `tokens.json` must have the same owner and mode `0700`.
 - `agent` and the operator commands send tokens only to an `https://` URL or to `http://` with a loopback IP address, such as `http://127.0.0.1:8325`. They reject `http://localhost`, URLs with embedded credentials, and HTTP redirects.
 - The server rejects request bodies larger than 4 MiB with HTTP `413`.

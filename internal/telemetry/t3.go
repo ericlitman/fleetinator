@@ -25,6 +25,7 @@ type T3Report struct {
 }
 
 type T3Project struct {
+	ProjectID     string `json:"projectId,omitempty"`
 	WorkspaceRoot string `json:"workspaceRoot"`
 	CanonicalKey  string `json:"canonicalKey"`
 }
@@ -84,18 +85,19 @@ func (r *T3Report) read(ctx context.Context, holders []SlotHolder, checks []T3Ru
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	rows, err := db.QueryContext(ctx, "SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL")
+	rows, err := db.QueryContext(ctx, "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var root string
-		if err := rows.Scan(&root); err != nil {
+		var project T3Project
+		if err := rows.Scan(&project.ProjectID, &project.WorkspaceRoot); err != nil {
 			return err
 		}
-		if key := canonicalOrigin(ctx, root); key != "" {
-			r.Projects = append(r.Projects, T3Project{WorkspaceRoot: root, CanonicalKey: key})
+		project.CanonicalKey = canonicalOrigin(ctx, project.WorkspaceRoot)
+		if project.CanonicalKey != "" {
+			r.Projects = append(r.Projects, project)
 		}
 	}
 	if err := rows.Err(); err != nil {
