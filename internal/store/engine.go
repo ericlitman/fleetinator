@@ -141,6 +141,7 @@ type Fleet func() []scorer.Host
 
 type HostOccupancy struct {
 	Drained     bool
+	DrainReason string
 	Allocations []scorer.Allocation
 }
 
@@ -517,7 +518,10 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 	if err != nil {
 		return nil, fmt.Errorf("read allocations: %w", err)
 	}
-	drained, err := queryAll(ctx, q, scanString, `SELECT host FROM host_drains`)
+	type drain struct{ host, reason string }
+	drained, err := queryAll(ctx, q, func(rows *sql.Rows) (d drain, err error) {
+		return d, rows.Scan(&d.host, &d.reason)
+	}, `SELECT host, reason FROM host_drains`)
 	if err != nil {
 		return nil, fmt.Errorf("read drains: %w", err)
 	}
@@ -527,10 +531,10 @@ func readOccupancy(ctx context.Context, q querier) (map[string]HostOccupancy, er
 		o.Allocations = append(o.Allocations, a.Allocation)
 		out[a.host] = o
 	}
-	for _, host := range drained {
-		o := out[host]
-		o.Drained = true
-		out[host] = o
+	for _, d := range drained {
+		o := out[d.host]
+		o.Drained, o.DrainReason = true, d.reason
+		out[d.host] = o
 	}
 	return out, nil
 }
@@ -838,14 +842,20 @@ func (s *Store) MarkSilent(ctx context.Context, now time.Time, cache *telemetry.
 	})
 }
 
+const RunnerUpdate = "runner-update"
+
+const replaceDrain = "excluded.reason <> '" + RunnerUpdate + "'"
+const releaseDrain = "(?2 = '' OR reason = ?2)"
+
 func (s *Store) Drain(ctx context.Context, host, reason string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO host_drains (host, reason, drained_at) VALUES (?, ?, ?)
-		ON CONFLICT (host) DO UPDATE SET reason = excluded.reason`, host, reason, now.UnixNano())
+		ON CONFLICT (host) DO UPDATE SET reason = excluded.reason
+		WHERE `+replaceDrain, host, reason, now.UnixNano())
 	return err
 }
 
-func (s *Store) Undrain(ctx context.Context, host string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM host_drains WHERE host = ?`, host)
+func (s *Store) Undrain(ctx context.Context, host, reason string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM host_drains WHERE host = ?1 AND `+releaseDrain, host, reason)
 	return err
 }
 
