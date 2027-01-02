@@ -86,10 +86,11 @@ type PressureSnapshot struct {
 }
 
 type SimlockStatus struct {
-	Running    int `json:"running"`
-	Reserved   int `json:"reserved"`
-	MaxRunning int `json:"maxRunning"`
-	MaxDevices int `json:"maxDevices"`
+	Requesters []string `json:"requesters,omitempty"`
+	Running    int      `json:"running"`
+	Reserved   int      `json:"reserved"`
+	MaxRunning int      `json:"maxRunning"`
+	MaxDevices int      `json:"maxDevices"`
 }
 
 type Freshness string

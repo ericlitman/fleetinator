@@ -158,7 +158,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	host, _, err := net.SplitHostPort(a.cfg.Listen)
 	if err != nil || !auth.IsLoopbackHost(host) {
-		return errors.New("agent listen requires a loopback IP and port")
+		return errors.New("agent CI supervision on Linux or macOS requires a loopback IP and port")
 	}
 	handler, err := a.supervise(ctx)
 	if err != nil {

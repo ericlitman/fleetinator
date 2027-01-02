@@ -57,10 +57,15 @@ func Run(ctx context.Context, args []string, version string, stdout, stderr io.W
 	case "worker":
 		return runWorker(ctx, args[1:], stdout, stderr)
 	default:
+		if args[0] == "ci-slot" && runCISlot != nil {
+			return runCISlot(args[1:])
+		}
 		printUsage(stderr)
 		return errors.New("unknown command")
 	}
 }
+
+var runCISlot func([]string) error
 
 const hostsFileUsage = "path to hosts.json registry (default ~/.config/fleetinator/hosts.json)"
 
@@ -79,6 +84,9 @@ Commands:
   backup     Take and verify a WAL-safe SQLite backup
   hosts      Validate or export the authoritative hosts registry
   version    Print build version`)
+	if runCISlot != nil {
+		_, _ = fmt.Fprintln(w, "  ci-slot    Run a macOS CI slot under launchd")
+	}
 }
 
 func defaultConfigPath(name string) (string, error) {
@@ -188,7 +196,7 @@ func runServer(ctx context.Context, args []string, stderr io.Writer) error {
 
 func runAgent(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	listen := fs.String("listen", "", "loopback address for Linux CI supervision")
+	listen := fs.String("listen", "", "loopback address for Linux or macOS CI supervision")
 	defaultHost, _ := os.Hostname()
 	defaultHost, _, _ = strings.Cut(defaultHost, ".")
 	host := fs.String("host", defaultHost, "short fleet host name")
