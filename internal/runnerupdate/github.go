@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,15 +31,15 @@ func command(ctx context.Context, dir, name string, args ...string) ([]byte, err
 }
 
 func releases(ctx context.Context) ([]release, release, error) {
-	data, err := command(ctx, "", "gh", "api", "repos/actions/runner/releases?per_page=100")
+	data, err := command(ctx, "", "gh", "api", "--paginate", "--slurp", "repos/actions/runner/releases?per_page=100")
 	if err != nil {
 		return nil, release{}, err
 	}
-	var all []release
-	if err := json.Unmarshal(data, &all); err != nil {
+	var pages [][]release
+	if err := json.Unmarshal(data, &pages); err != nil {
 		return nil, release{}, err
 	}
-	return stableReleases(all)
+	return stableReleases(slices.Concat(pages...))
 }
 
 func setupPath(platform string) string { return "ops/" + platform + "/setup.sh" }
@@ -66,7 +67,7 @@ func cloneMain(ctx context.Context, dir string) (map[string]pin, error) {
 type pull struct {
 	Number             int
 	State, Title, Body string
-	MergedAt           *string `json:"merged_at"`
+	Mergeable          string `json:"-"`
 	Head               struct{ SHA string }
 }
 
@@ -85,7 +86,7 @@ func pinPull(ctx context.Context, tag string) (pull, error) {
 		for _, pr := range page {
 			if pr.State == "open" {
 				open = pr
-			} else if pr.MergedAt == nil && version.MatchString(pr.Title+"\n"+pr.Body) {
+			} else if version.MatchString(pr.Title + "\n" + pr.Body) {
 				return pull{}, fmt.Errorf("runner %s rejected in #%d", tag, pr.Number)
 			}
 		}
@@ -93,11 +94,12 @@ func pinPull(ctx context.Context, tag string) (pull, error) {
 	if open.Number == 0 || !version.MatchString(open.Title+"\n"+open.Body) {
 		return open, nil
 	}
-	data, err = command(ctx, "", "gh", "pr", "view", strconv.Itoa(open.Number), "--repo", repo, "--json", "statusCheckRollup")
+	data, err = command(ctx, "", "gh", "pr", "view", strconv.Itoa(open.Number), "--repo", repo, "--json", "statusCheckRollup,mergeable")
 	if err != nil {
 		return pull{}, err
 	}
 	var checks struct {
+		Mergeable         string
 		StatusCheckRollup []struct{ Conclusion, State string }
 	}
 	if err := json.Unmarshal(data, &checks); err != nil {
@@ -109,6 +111,7 @@ func pinPull(ctx context.Context, tag string) (pull, error) {
 			return pull{}, fmt.Errorf("runner pin PR #%d has failing checks", open.Number)
 		}
 	}
+	open.Mergeable = checks.Mergeable
 	return open, nil
 }
 
@@ -146,7 +149,7 @@ func propose(ctx context.Context, dir string, current map[string]pin, latest rel
 		}
 		head, _, _ = strings.Cut(string(remote), "\t")
 	}
-	same := head != ""
+	same := head != "" && pr.Mergeable != "CONFLICTING"
 	if same {
 		if _, err := command(ctx, dir, "git", "fetch", "--depth=1", "origin", head); err != nil {
 			return err
@@ -174,7 +177,7 @@ func propose(ctx context.Context, dir string, current map[string]pin, latest rel
 	title := "MOB-2097: update GitHub Actions runners to " + latest.Tag
 	body := fmt.Sprintf("## Summary\nUpdate Linux and macOS runners to [%s](https://github.com/actions/runner/releases/tag/%s).\n\n## Evidence\nBoth asset digests match the release checksums.\n\n- Linux x64 `%s`\n- macOS arm64 `%s`\n\n## Merge Danger\nThe updater will install these pins one host at a time after merge. Revert to roll back.\n\nLinear: MOB-2097", latest.Tag, latest.Tag, next["linux"].digest, next["darwin"].digest)
 	if !same {
-		if _, err := command(ctx, dir, "git", "commit", "-am", title); err != nil {
+		if _, err := command(ctx, dir, "git", "-c", "user.name=fleetinator", "-c", "user.email=fleetinator@users.noreply.github.com", "commit", "-am", title); err != nil {
 			return err
 		}
 		if _, err := command(ctx, dir, "git", "push", "--force-with-lease="+ref+":"+head, "origin", "HEAD:"+ref); err != nil {

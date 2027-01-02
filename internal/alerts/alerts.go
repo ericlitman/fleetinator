@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ericlitman/fleetinator/internal/auth"
 )
@@ -23,7 +24,7 @@ func post(ctx context.Context, service, endpoint string, payload any, result any
 		return fmt.Errorf("%s: invalid endpoint", service)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{CheckRedirect: auth.DisallowRedirects}
+	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: auth.DisallowRedirects}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("%s: request failed", service)

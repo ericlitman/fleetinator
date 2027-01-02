@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ericlitman/fleetinator/internal/alerts"
-	"github.com/ericlitman/fleetinator/internal/server"
 )
 
 func alertAction(active, complete bool) string {
@@ -33,7 +32,7 @@ func notify(ctx context.Context, key, urgency, title, problem string, complete b
 	return nil
 }
 
-func reconcile(ctx context.Context, client Operator, status server.StatusResponse, stamps map[string][]string, latest release) error {
+func reconcile(ctx context.Context, client Operator, stamps map[string][]string, latest release) error {
 	dir, err := os.MkdirTemp("", "fleetinator-runner-update-")
 	if err != nil {
 		return err
@@ -47,9 +46,13 @@ func reconcile(ctx context.Context, client Operator, status server.StatusRespons
 	if latest.Tag != "" {
 		proposalErr = propose(ctx, dir, pins, latest)
 	}
-	h, planErr := nextHost(status.Hosts, stamps, pins)
-	if h.Host != "" {
-		if err := rollout(ctx, client, dir, h, stamps, pins[h.OS]); err != nil {
+	status, err := client.Status(ctx)
+	if err != nil {
+		return errors.Join(proposalErr, err)
+	}
+	next, planErr := nextHost(status.Hosts, stamps, pins)
+	if h := next.Config; h.Host != "" {
+		if err := rollout(ctx, client, dir, next, stamps, pins[h.OS]); err != nil {
 			planErr = errors.Join(planErr, fmt.Errorf("%s: %w", h.Host, err))
 		}
 	}
@@ -77,7 +80,7 @@ func Run(ctx context.Context, client Operator) error {
 		if len(stamps) == 0 {
 			failure = errors.Join(failure, errors.New("no registered CI hosts"))
 		} else {
-			failure = errors.Join(failure, reconcile(ctx, client, status, stamps, latest))
+			failure = errors.Join(failure, reconcile(ctx, client, stamps, latest))
 		}
 	}
 	complete := len(stamps) > 0 && len(stable) > 0
@@ -89,14 +92,13 @@ func Run(ctx context.Context, client Operator) error {
 			stale = append(stale, fmt.Sprintf("%s behind since %s", name, since.Format(time.RFC3339)))
 		}
 	}
+	failure = errors.Join(failure, notify(ctx, "stale", "high", "CI runners at least 20 days behind", strings.Join(stale, "\n"), complete))
+	failure = errors.Join(failure, alerts.Capture(ctx, "fleetinator_runner_update_run", map[string]any{
+		"latest": latest.Tag, "hosts": len(stamps), "stale": len(stale), "failed": failure != nil, "complete": complete,
+	}))
 	problem := ""
 	if failure != nil {
 		problem = failure.Error()
 	}
-	return errors.Join(failure,
-		notify(ctx, "stale", "high", "CI runners at least 20 days behind", strings.Join(stale, "\n"), complete),
-		notify(ctx, "failed", "low", "CI runner update failed", problem, complete),
-		alerts.Capture(ctx, "fleetinator_runner_update_run", map[string]any{
-			"latest": latest.Tag, "hosts": len(stamps), "stale": len(stale), "failed": failure != nil, "complete": complete,
-		}))
+	return errors.Join(failure, notify(ctx, "failed", "low", "CI runner update failed", problem, true))
 }

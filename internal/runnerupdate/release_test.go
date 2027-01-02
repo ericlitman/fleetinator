@@ -67,6 +67,8 @@ func TestStaleSince(t *testing.T) {
 		{[]string{"2.10.0"}, later, true},
 		{[]string{"2.11.0"}, time.Time{}, true},
 		{[]string{"", "2.9.0"}, first, false},
+		{[]string{"!missing", "2.9.0"}, first, false},
+		{[]string{"unstamped:2.9.0", "2.11.0"}, first, true},
 		{nil, time.Time{}, false},
 	} {
 		since, complete := staleSince(tc.versions, releases)

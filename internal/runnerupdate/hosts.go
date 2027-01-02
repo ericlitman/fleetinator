@@ -9,11 +9,19 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ericlitman/fleetinator/internal/registry"
+	"github.com/ericlitman/fleetinator/internal/scaleset"
+	"github.com/ericlitman/fleetinator/internal/scorer"
 	"github.com/ericlitman/fleetinator/internal/server"
 	"github.com/ericlitman/fleetinator/internal/store"
 	"github.com/ericlitman/fleetinator/internal/telemetry"
+)
+
+const (
+	missing   = "!missing"
+	unstamped = "unstamped:"
 )
 
 type Operator interface {
@@ -49,12 +57,13 @@ done
 
 func readStamps(ctx context.Context, h registry.HostConfig) ([]string, error) {
 	data, err := ssh(ctx, h, eachSlot(h, `if [ ! -d "$runner" ]; then
-  echo "!missing"
+  echo "`+missing+`"
  elif [ -f "$runner/.fleetinator-version" ]; then
   version=$(cat "$runner/.fleetinator-version")
   printf '%s\n' "$version"
  else
-  echo
+  version=$(sed -n 's/.*"Runner\.Listener\/\([0-9][0-9.]*\)".*/\1/p' "$runner/bin/Runner.Listener.deps.json" | head -n 1)
+  echo "${version:+`+unstamped+`$version}"
  fi`)).Output()
 	if err != nil {
 		return nil, fmt.Errorf("read runner stamps over SSH: %w", err)
@@ -67,8 +76,8 @@ func parseStamps(data string, count int) ([]string, error) {
 	if !strings.HasSuffix(data, "\n") || len(stamps) != count {
 		return nil, fmt.Errorf("expected %d runner stamps, got %d", count, len(stamps))
 	}
-	if i := slices.Index(stamps, "!missing"); i >= 0 {
-		return nil, fmt.Errorf("missing runner directory for slot %d", i+1)
+	if i := slices.Index(stamps, missing); i >= 0 {
+		return stamps, fmt.Errorf("missing runner directory for slot %d", i+1)
 	}
 	return stamps, nil
 }
@@ -98,10 +107,28 @@ func supervised(h server.HostStatus) bool {
 	return h.Freshness == telemetry.FreshnessFresh && h.Telemetry != nil && h.Telemetry.CISupervised
 }
 
+func acceptsCIWhenIdle(s server.HostStatus) bool {
+	if s.Telemetry == nil {
+		return false
+	}
+	idle := *s.Telemetry
+	idle.Pressure = nil
+	if idle.CPUUsedPercent != nil {
+		idle.CPUUsedPercent = new(0.0)
+	}
+	if idle.MemAvailRatio != nil {
+		idle.MemAvailRatio = new(1.0)
+	}
+	if idle.Simlock != nil {
+		idle.Simlock = &telemetry.SimlockStatus{MaxRunning: idle.Simlock.MaxRunning}
+	}
+	host := scorer.Host{Config: s.Config, Freshness: s.Freshness, Report: &idle, Drained: s.Drained}
+	return scorer.Pick(scaleset.CIResources(s.Config.OS), []scorer.Host{host}).Outcome == scorer.OutcomePlaced
+}
+
 func hasPeer(hosts []server.HostStatus, h registry.HostConfig) bool {
 	return slices.ContainsFunc(hosts, func(peer server.HostStatus) bool {
-		return peer.Config.Host != h.Host && peer.Config.OS == h.OS && slots(peer.Config) > 0 &&
-			!peer.Drained && peer.UnknownCount == 0 && supervised(peer)
+		return peer.Config.Host != h.Host && peer.Config.OS == h.OS && peer.UnknownCount == 0 && acceptsCIWhenIdle(peer)
 	})
 }
 
@@ -109,8 +136,12 @@ func matches(h registry.HostConfig, stamps []string, p pin) bool {
 	return len(stamps) == slots(h) && !slices.ContainsFunc(stamps, func(v string) bool { return v != p.version })
 }
 
-func nextHost(hosts []server.HostStatus, stamps map[string][]string, pins map[string]pin) (registry.HostConfig, error) {
-	var next registry.HostConfig
+func inventoried(stamps []string) bool {
+	return len(stamps) > 0 && !slices.Contains(stamps, missing)
+}
+
+func nextHost(hosts []server.HostStatus, stamps map[string][]string, pins map[string]pin) (server.HostStatus, error) {
+	var next server.HostStatus
 	var blocked error
 	for _, s := range hosts {
 		h := s.Config
@@ -118,20 +149,20 @@ func nextHost(hosts []server.HostStatus, stamps map[string][]string, pins map[st
 			continue
 		}
 		if s.DrainReason == store.RunnerUpdate {
-			if stamps[h.Host] == nil {
-				return registry.HostConfig{}, nil
+			if !inventoried(stamps[h.Host]) {
+				return server.HostStatus{}, nil
 			}
-			return h, nil
+			return s, nil
 		}
-		if s.Drained || stamps[h.Host] == nil || matches(h, stamps[h.Host], pins[h.OS]) {
+		if s.Drained || !inventoried(stamps[h.Host]) || matches(h, stamps[h.Host], pins[h.OS]) {
 			continue
 		}
 		if !hasPeer(hosts, h) {
 			blocked = fmt.Errorf("%s: no healthy CI peer", h.Host)
 			continue
 		}
-		if next.Host == "" {
-			next = h
+		if next.Config.Host == "" {
+			next = s
 		}
 	}
 	return next, blocked
@@ -160,7 +191,8 @@ func heldStatus(ctx context.Context, client Operator, h registry.HostConfig) (se
 	return status, server.HostStatus{}, errors.New("runner-update drain or host configuration changed")
 }
 
-func rollout(ctx context.Context, client Operator, dir string, h registry.HostConfig, stamps map[string][]string, p pin) error {
+func rollout(ctx context.Context, client Operator, dir string, next server.HostStatus, stamps map[string][]string, p pin) error {
+	h := next.Config
 	if err := client.SetDrained(ctx, h.Host, true); err != nil {
 		return err
 	}
@@ -168,10 +200,17 @@ func rollout(ctx context.Context, client Operator, dir string, h registry.HostCo
 	if err != nil {
 		return err
 	}
+	if next.DrainReason != store.RunnerUpdate && !hasPeer(status.Hosts, h) {
+		return errors.Join(errors.New("no healthy CI peer"), client.SetDrained(ctx, h.Host, false))
+	}
 	if !idle(status.CIRunners, h.Host) {
 		return nil
 	}
 	if err := install(ctx, dir, h); err != nil {
+		return err
+	}
+	installed, _, err := heldStatus(ctx, client, h)
+	if err != nil {
 		return err
 	}
 	stamps[h.Host], err = readStamps(ctx, h)
@@ -181,12 +220,20 @@ func rollout(ctx context.Context, client Operator, dir string, h registry.HostCo
 	if !matches(h, stamps[h.Host], p) {
 		return fmt.Errorf("expected runner %s in all %d slots", p.version, slots(h))
 	}
-	_, s, err := heldStatus(ctx, client, h)
-	if err != nil {
-		return err
+	wait, cancel := context.WithTimeout(ctx, telemetry.StaleAfter)
+	defer cancel()
+	for {
+		_, s, err := heldStatus(ctx, client, h)
+		if err != nil {
+			return err
+		}
+		if supervised(s) && s.ReceivedAt != nil && s.ReceivedAt.After(installed.GeneratedAt) {
+			return client.SetDrained(ctx, h.Host, false)
+		}
+		select {
+		case <-wait.Done():
+			return errors.New("missing fresh CI supervision after setup")
+		case <-time.After(time.Second):
+		}
 	}
-	if !supervised(s) {
-		return errors.New("missing fresh CI supervision after setup")
-	}
-	return client.SetDrained(ctx, h.Host, false)
 }

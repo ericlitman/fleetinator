@@ -849,7 +849,7 @@ const releaseDrain = "(?2 = '' OR reason = ?2)"
 
 func (s *Store) Drain(ctx context.Context, host, reason string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO host_drains (host, reason, drained_at) VALUES (?, ?, ?)
-		ON CONFLICT (host) DO UPDATE SET reason = excluded.reason, drained_at = excluded.drained_at
+		ON CONFLICT (host) DO UPDATE SET reason = excluded.reason
 		WHERE `+replaceDrain, host, reason, now.UnixNano())
 	return err
 }

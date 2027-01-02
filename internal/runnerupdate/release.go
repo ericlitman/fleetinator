@@ -57,7 +57,8 @@ func stableReleases(all []release) ([]release, release, error) {
 func staleSince(stamps []string, releases []release) (time.Time, bool) {
 	complete := len(stamps) > 0 && len(releases) > 0
 	oldest := ""
-	for _, v := range stamps {
+	for _, stamp := range stamps {
+		v := strings.TrimPrefix(stamp, unstamped)
 		if !validVersion(v) {
 			complete = false
 			continue
