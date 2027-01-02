@@ -192,7 +192,7 @@ On a drained x86_64 CI host with Docker, jq, zstd, e2fsprogs and util-linux, run
 
 Keep the CI listener and `agentUrl` above. Add `runsc` to the host's `capabilities` and set `ciSlots.unfret-linux` to `capacityUnits` (4 on bee101, 3 on each bee10-32gb host). Restart the agent and server. Check `runscReady` in `/v1/status` before undraining. The agent checks volume access and runs a canary container once at startup, so after you correct a `runscError`, restart it.
 
-A sandbox can write `resources.disk` GiB under `/home/node/unfret`, `/tmp` and `/var/tmp`. Writes elsewhere go to an overlay in memory and count against its memory limit. Placement requires free space for the whole volume above the disk floor. When a container exits, the agent deletes its volume and frees its slot.
+A sandbox can write `resources.disk` GiB under `/home/node/unfret`, `/tmp` and `/var/tmp`. `/run/unfret`, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only. Writes elsewhere go to an overlay in memory and count against its memory limit. Placement requires free space for the whole volume above the disk floor. When a container exits, the agent deletes its volume and frees its slot.
 
 Use the operator bearer token for `/v1/instances` and the same token as `X-Agent37-Key` for `/v1/instances/{id}/preview/`. Sandboxes start with egress denied. An allowlist enables HTTPS CONNECT through the runner's loopback proxy. Each tunnel must open with a TLS ClientHello whose server name matches the CONNECT host. Every policy change closes existing connections, and the policy survives an agent restart. `exec` returns at most the first 1 MiB each of stdout and stderr. A create response with `status: "overflow"` directs the caller to Agent37.
 

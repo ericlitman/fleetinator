@@ -323,15 +323,23 @@ func (b *linuxSandbox) launch(req sandbox.Create) error {
 	if err := b.listen(); err != nil {
 		return err
 	}
+	run := filepath.Join(socketRoot, b.ID)
+	for name, content := range map[string]string{"hosts": "127.0.0.1 localhost\n::1 localhost\n", "hostname": "sandbox\n", "resolv.conf": ""} {
+		path := filepath.Join(run, name)
+		if err := errors.Join(os.WriteFile(path, []byte(content), 0644), os.Chmod(path, 0644)); err != nil {
+			return err
+		}
+	}
 	return exec.Command("docker", "run", "-d", "--pull=never", "--name", containerPrefix+b.ID,
 		"--runtime=runsc-unfret", "--network=none", "--cgroup-parent=unfret-sandboxes.slice",
 		"--log-driver=json-file", "--log-opt=max-size=10m", "--log-opt=max-file=1",
 		fmt.Sprintf("--cpus=%g", req.CPU), fmt.Sprintf("--memory=%gg", req.Memory),
 		"--label", "fleetinator.sandbox.id="+b.ID, "--label", "fleetinator.worker.id="+b.WorkerID,
 		"--label", "fleetinator.lease.id="+b.LeaseID, "--label", "fleetinator.slot.index="+strconv.Itoa(b.SlotIndex),
-		"--label", "fleetinator.boot.id="+b.BootID, "-e", "RUNNER_SOCKET=/run/unfret/runner.sock",
+		"--label", "fleetinator.boot.id="+b.BootID, "-e", "RUNNER_SOCKET=/tmp/runner.sock",
 		"-v", mnt+"/unfret:/home/node/unfret", "-v", mnt+"/tmp:/tmp", "-v", mnt+"/var-tmp:/var/tmp",
-		"-v", filepath.Join(socketRoot, b.ID)+":/run/unfret", strings.Replace(req.Template, "@", ":", 1)).Run()
+		"-v", run+":/run/unfret:ro", "-v", run+"/hosts:/etc/hosts:ro",
+		"-v", run+"/hostname:/etc/hostname:ro", "-v", run+"/resolv.conf:/etc/resolv.conf:ro", strings.Replace(req.Template, "@", ":", 1)).Run()
 }
 
 func removeVolume(id string) error {
@@ -552,7 +560,7 @@ func (b *linuxSandbox) preview(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetWriteDeadline(time.Time{})
 	_ = rc.SetReadDeadline(time.Time{})
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		fd, err := unix.Open(filepath.Join(socketRoot, b.ID, "runner.sock"), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, err := unix.Open(filepath.Join(volumeRoot, b.ID, "mnt/tmp/runner.sock"), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, err
 		}
