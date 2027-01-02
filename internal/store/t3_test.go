@@ -58,7 +58,7 @@ func TestAssignBatch(t *testing.T) {
 				return items
 			}
 			items := assign()
-			if err := st.MarkSilent(ctx, testNow.Add(24*time.Hour), func(string) (time.Time, bool) { return testNow, true }); err != nil {
+			if err := st.MarkSilent(ctx, testNow.Add(24*time.Hour), telemetry.NewCache(now)); err != nil {
 				t.Fatal(err)
 			}
 			again := assign()

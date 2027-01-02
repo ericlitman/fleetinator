@@ -107,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/telemetry/{host}", s.handleTelemetry)
 	mux.HandleFunc("POST /v1/reservations", s.operator(s.handleReserve))
 	mux.HandleFunc("GET /v1/reservations/{id}", s.operator(s.handleReservation))
+	mux.HandleFunc("POST /v1/reservations/{id}/release", s.operator(s.handleReleaseReservation))
 	mux.HandleFunc("POST /v1/assignments/batch", s.operator(s.handleBatch))
 	mux.HandleFunc("POST /v1/assignments/{id}/heartbeat", s.operator(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/assignments/{id}/release", s.operator(s.handleRelease))
